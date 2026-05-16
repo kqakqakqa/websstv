@@ -1,0 +1,40 @@
+﻿<!DOCTYPE html>
+<html lang="zh-CN">
+
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>SSTV 图片解码器</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+
+<body>
+
+  <h2>📡 SSTV 图片解码器</h2>
+
+  <h3>📁 音频</h3>
+  <input type="file" id="audioFile" accept="audio/*" title="选择 SSTV 音频文件">
+
+  <div>
+    <button id="detectBtn" disabled>🔍 检测</button>
+    <select id="manualMode" title="手动选择 SSTV 模式">
+      <option value="">选择模式</option>
+    </select>
+  </div>
+
+  <button id="decodeBtn" disabled class="primary">🖼️ 解码</button>
+  <span id="statusMsg"></span>
+
+  <h3>📈 频率图</h3>
+  <div class="freq-container">
+    <canvas id="freqCanvas"></canvas>
+    <canvas id="overlayCanvas"></canvas>
+  </div>
+
+  <h3>🖼️ 解码图片</h3>
+  <canvas id="imageCanvas" width="320" height="256"></canvas>
+
+  <script type="module" src="script.js"></script>
+</body>
+
+</html>
