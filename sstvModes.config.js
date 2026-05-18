@@ -1,17 +1,94 @@
 // 300ms       1900Hz         leader tone
-// 10ms        1200Hz         break
+// 10ms        1200Hz         leader break
 // 300ms       1900Hz         leader tone
 // 30ms        1200Hz         VIS start
-// 30ms * 8    1300/1100Hz    VIS
+// 30ms * 8    1300/1100Hz    VIS bit
 // 30ms        1200Hz         VIS stop
 
 // SSTV 频率常量定义
-const freq_sync = 1200; // 同步脉冲频率 (Hz)
-const freq_black = 1500; // 黑色电平频率 (Hz)
-const freq_white = 2300; // 白色电平频率 (Hz)
-const freq_leader = 1900; // 领导信号频率 (Hz)
-const freq_VIS_bit_0 = 1300; // VIS 0 bit 频率 (Hz)
-const freq_VIS_bit_1 = 1100; // VIS 1 bit 频率 (Hz)
+const freq_leaderTone = 1900;
+
+const freq_sync = 1200;
+
+const freq_visBit_0 = 1300;
+const freq_visBit_1 = 1100;
+
+const freq_colorBlack = 1500;
+const freq_colorWhite = 2300;
+
+// 各 pattern 标称时长 (ms)
+const duration_leaderTone = 300;
+const duration_leaderBreak = 10;
+const duration_visBit = 30; // visStart, visBit, visStop
+
+// pattern 匹配规则（sync 从 mode.syncMs 动态生成，不在此处写死）
+const patternMatchRules = {
+  leaderTone: {
+    freqRange: [freq_leaderTone / 1.02, freq_leaderTone * 1.02],
+    durationRange: [duration_leaderTone / 1.01, duration_leaderTone, duration_leaderTone],
+    matchRatio: 0.9
+  },
+  leaderBreak: {
+    freqRange: [freq_sync / 1.02, freq_sync * 1.02],
+    durationRange: [duration_leaderBreak / 1.01, duration_leaderBreak, duration_leaderBreak * 1.01],
+    matchRatio: 0.9
+  },
+
+  visStart: {
+    freqRange: [freq_sync / 1.02, freq_sync * 1.02],
+    durationRange: [duration_visBit / 1.01, duration_visBit, duration_visBit * 1.01],
+    matchRatio: 0.9
+  },
+  visStop: {
+    freqRange: [freq_sync / 1.02, freq_sync * 1.02],
+    durationRange: [duration_visBit / 1.01, duration_visBit, duration_visBit * 1.01],
+    matchRatio: 0.9
+  },
+
+  visBit_0: {
+    freqRange: [freq_visBit_0 / 1.02, freq_visBit_0 * 1.02],
+    durationRange: [duration_visBit / 1.01, duration_visBit, duration_visBit * 1.01],
+    matchRatio: 0.9
+  },
+  visBit_1: {
+    freqRange: [freq_visBit_1 / 1.02, freq_visBit_1 * 1.02],
+    durationRange: [duration_visBit / 1.01, duration_visBit, duration_visBit * 1.01],
+    matchRatio: 0.9
+  },
+};
+
+function getPatternMatchRule_sync(syncMs) {
+  return {
+    freqRange: [freq_sync / 1.02, freq_sync * 1.02],
+    durationRange: [syncMs / 1.01, syncMs, syncMs * 1.01],
+    matchRatio: 0.9
+  };
+}
+
+// 叠画标记样式（颜色固定、高度固定，宽度由实际数据决定）
+const patternStyles = {
+  leaderTone: { color: '#4488ff44', range: patternMatchRules.leaderTone.freqRange },
+  leaderBreak: { color: '#ff444444', range: patternMatchRules.leaderBreak.freqRange },
+
+  visStart: { color: '#8844ff44', range: patternMatchRules.visStart.freqRange },
+  visStop: { color: '#8844ff44', range: patternMatchRules.visStop.freqRange },
+  visBit_0: { color: '#4488ff44', range: patternMatchRules.visBit_0.freqRange },
+  visBit_1: { color: '#4488ff44', range: patternMatchRules.visBit_1.freqRange },
+
+  sync: { color: '#ff444444', range: [freq_sync / 1.02, freq_sync * 1.02] },
+
+  color: { color: '#88888844', range: [freq_colorBlack, freq_colorWhite] },
+  comp_Y: { color: '#88888844', range: [freq_colorBlack, freq_colorWhite] },
+  comp_Y1: { color: '#88888844', range: [freq_colorBlack, freq_colorWhite] },
+  comp_Y2: { color: '#88888844', range: [freq_colorBlack, freq_colorWhite] },
+  comp_Cr: { color: '#44ffff44', range: [freq_colorBlack, freq_colorWhite] },
+  comp_Cb: { color: '#ffff4444', range: [freq_colorBlack, freq_colorWhite] },
+  comp_R: { color: '#ff444444', range: [freq_colorBlack, freq_colorWhite] },
+  comp_G: { color: '#44ff4444', range: [freq_colorBlack, freq_colorWhite] },
+  comp_B: { color: '#4444ff44', range: [freq_colorBlack, freq_colorWhite] },
+
+  default: { color: '#88888844', range: [1000, 2500] }
+};
 
 //   syncMs      - 行同步脉冲长度 (1200Hz)
 //   porchMs     - 行同步后间隙 (1500Hz)
@@ -198,11 +275,17 @@ sstvModes.forEach(m => { if (!visMap.has(m.vis)) visMap.set(m.vis, []); visMap.g
 // 导出所有常量
 export {
   freq_sync,
-  freq_black,
-  freq_white,
-  freq_leader,
-  freq_VIS_bit_0,
-  freq_VIS_bit_1,
+  freq_colorBlack,
+  freq_colorWhite,
+  freq_leaderTone,
+  freq_visBit_0,
+  freq_visBit_1,
+  duration_leaderTone,
+  duration_leaderBreak,
+  duration_visBit,
+  patternStyles,
+  patternMatchRules,
+  getPatternMatchRule_sync,
   sstvModes,
   visMap
 };

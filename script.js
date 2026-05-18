@@ -1,11 +1,8 @@
-// SSTV 页面逻辑 — DOM 交互、Canvas 渲染、状态管理
-import { sstvModes, visMap, freq_sync, freq_black, freq_white, freq_leader } from './sstvModes.config.js';
-import { audioToFreqs } from './freqAnalyzer.js';
-import { decodeSSTV } from './sstvDecoder.js'; // 移除了不再单独导出的 detectVIS
+import { sstvModes, visMap, freq_sync, freq_colorBlack, freq_colorWhite, freq_leaderTone, freq_visBit_0, freq_visBit_1, patternStyles, patternMatchRules } from './sstvModes.config.js';
+import { audioToFreqs } from './audioToFreqs.js';
+import { decodeSSTV } from './sstvDecoder.js';
 
-// ═══════════════════════════════════════════
-// 2. DOM refs
-// ═══════════════════════════════════════════
+// === DOM refs ===
 const fileInput = document.getElementById('audioFile');
 const freqCanvas = document.getElementById('freqCanvas');
 const fctx = freqCanvas.getContext('2d');
@@ -13,7 +10,6 @@ const overlayCanvas = document.getElementById('overlayCanvas');
 const octx = overlayCanvas.getContext('2d');
 const imageCanvas = document.getElementById('imageCanvas');
 const ictx = imageCanvas.getContext('2d');
-const detectBtn = document.getElementById('detectBtn');
 const decodeBtn = document.getElementById('decodeBtn');
 
 const manualMode = document.getElementById('manualMode');
@@ -34,10 +30,9 @@ systems.forEach(sys => {
 let currentFreqData = null;
 let detectedVis = null;
 let selectedMode = null;
+let isAutoMode = true;       // 是否自动模式
 
-// ═══════════════════════════════════════════
-// 3. 音频加载 + 频率提取
-// ═══════════════════════════════════════════
+// === 音频加载 + 频率提取 ===
 fileInput.addEventListener('change', async e => {
   const file = e.target.files[0]; if (!file) return;
   statusMsg.textContent = '⏳ 解码音频...'; statusMsg.textContent = '';
@@ -46,12 +41,11 @@ fileInput.addEventListener('change', async e => {
   const buf = await actx.decodeAudioData(ab);
   const samples = buf.getChannelData(0);
   currentFreqData = { samples, sr: buf.sampleRate };
-  detectedVis = null; selectedMode = null;
-  manualMode.value = ''; decodeBtn.disabled = true;
+  detectedVis = null; selectedMode = null; isAutoMode = true;
+  manualMode.value = ''; decodeBtn.disabled = false;
   renderFrequency(samples, buf.sampleRate);
   // 清除旧叠画
   octx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
-  detectBtn.disabled = false;
   statusMsg.textContent = `✅ 已加载 ${(samples.length / buf.sampleRate).toFixed(1)}s, ${buf.sampleRate}Hz`;
 });
 
@@ -71,7 +65,7 @@ function renderFrequency(samples, sr) {
   const minF = 1000, maxF = 2500;
   const freqs = audioToFreqs(samples, sr);
 
-  // ── 频率曲线（只画在上方频率区） ──
+  // 频率曲线（只画在上方频率区）
   fctx.save();
   fctx.beginPath(); fctx.strokeStyle = '#0fc'; fctx.lineWidth = 1;
   let first = true;
@@ -84,13 +78,13 @@ function renderFrequency(samples, sr) {
   fctx.stroke();
   fctx.restore();
 
-  // ── 频率网格（只画在上方频率区） ──
+  // 频率网格（只画在上方频率区）
   drawGrid(fctx, canvasWidth, freqAreaH, minF, maxF);
 
-  // ── 时间轴（画在底部 40px 区域） ──
+  // 时间轴（画在底部 40px 区域）
   drawTimeAxis(fctx, canvasWidth, freqAreaH, timeAxisH, totalDurationMs);
 
-  // ── 频率区和时间轴区的分隔线 ──
+  // 频率区和时间轴区的分隔线
   fctx.strokeStyle = '#555';
   fctx.lineWidth = 1;
   fctx.beginPath();
@@ -105,9 +99,9 @@ function renderFrequency(samples, sr) {
 function drawGrid(ctx, w, h, min, max) {
   const lines = [
     { f: freq_sync, c: '#f44', l: `${freq_sync}Hz sync` },
-    { f: freq_black, c: '#222', l: `${freq_black}Hz black` },
-    { f: freq_leader, c: '#48f', l: `${freq_leader}Hz leader` },
-    { f: freq_white, c: '#888', l: `${freq_white}Hz white` }
+    { f: freq_colorBlack, c: '#222', l: `${freq_colorBlack}Hz black` },
+    { f: freq_leaderTone, c: '#48f', l: `${freq_leaderTone}Hz leader` },
+    { f: freq_colorWhite, c: '#888', l: `${freq_colorWhite}Hz white` }
   ];
   ctx.setLineDash([4, 6]); ctx.font = '10px monospace';
   lines.forEach(({ f, c, l }) => {
@@ -163,53 +157,72 @@ function drawTimeAxis(ctx, w, offsetY, axisH, totalDurationMs) {
   ctx.stroke();
 }
 
-// ═══════════════════════════════════════════
-// 4. VIS 检测 / 模式选择
-// ═══════════════════════════════════════════
-detectBtn.addEventListener('click', () => {
-  if (!currentFreqData || !freqCanvas._freqs) { statusMsg.textContent = '⚠️ 请先加载音频'; return; }
-  statusMsg.textContent = '🔍 正在通过状态机预解码识别 VIS...';
-
-  // 状态机引擎内部已经集成了全局 Leader 检测，这里通过虚拟一个默认模式进行流式扫描
-  const virtualMode = { headerLines: 0, lines: 1, cols: 160, syncMs: 9, format: 'BW', compMs: [100] };
-  const res = decodeSSTV(currentFreqData.samples, currentFreqData.sr, virtualMode, freqCanvas._freqs);
-
-  // 提取扫描中抓取到的状态机同步段
-  if (res && res.syncSegments && res.syncSegments.length > 0) {
-    statusMsg.textContent = `✅ 状态机就绪，已成功定位图像起始同步信号！请选择模式进行画面恢复。`;
-    drawOverlaySegments(res);
-  } else {
-    detectedVis = null;
-    statusMsg.textContent = '⚠️ 未能自动捕捉到同步特征，请手动选择模式后直接解码';
+// === VIS 自动检测（解码时内部调用） ===
+function autoDetectVIS() {
+  if (!currentFreqData || !freqCanvas._freqs) return null;
+  const defaultMode = sstvModes[0];
+  const res = decodeSSTV(currentFreqData.samples, currentFreqData.sr, defaultMode, freqCanvas._freqs);
+  if (res && res.visOverlay && res.visOverlay.leaderTonePatterns && res.visOverlay.leaderTonePatterns.length > 0) {
+    detectedVis = extractVisCodeFromPatterns(res.visOverlay.visBitPatterns);
+    drawOverlayPatterns(res);
+    return res.autoDetectedMode || null;
   }
-});
+  return null;
+}
 
 function selectMode(mode) {
   selectedMode = mode; manualMode.value = mode.vis; decodeBtn.disabled = false;
-  statusMsg.textContent = `📌 已选: ${mode.name} (${mode.system}, ${mode.time}s, ${mode.lines}×${m.cols}) — 点"解码为图片"`;
+  isAutoMode = false;
+  statusMsg.textContent = `📌 手动: ${mode.name} (${mode.system}, ${mode.time}s, ${mode.lines}×${mode.cols}) — 点"解码为图片"`;
 }
 manualMode.addEventListener('change', () => {
-  const vis = Number(manualMode.value); if (isNaN(vis)) { selectedMode = null; decodeBtn.disabled = true; return; }
-  const modes = visMap.get(vis) || []; if (modes.length > 0) { selectMode(modes[0]); }
+  const vis = Number(manualMode.value);
+  if (isNaN(vis)) {
+    // 选择了"自动"
+    isAutoMode = true;
+    selectedMode = null;
+    decodeBtn.disabled = false;
+    statusMsg.textContent = '🔄 自动模式 — 解码时将自动检测 VIS';
+    return;
+  }
+  isAutoMode = false;
+  const modes = visMap.get(vis) || [];
+  if (modes.length > 0) { selectMode(modes[0]); }
 });
 
-// ═══════════════════════════════════════════
-// 5. 解码按钮
-// ═══════════════════════════════════════════
+// === 解码按钮 ===
 decodeBtn.addEventListener('click', () => {
-  if (!currentFreqData || !selectedMode) { statusMsg.textContent = '⚠️ 请先加载音频并选择模式'; return; }
+  if (!currentFreqData) { statusMsg.textContent = '⚠️ 请先加载音频'; return; }
   const { samples, sr } = currentFreqData;
-  const mode = selectedMode;
+
+  // 自动模式：先检测 VIS 再解码
+  let mode = selectedMode;
+  if (isAutoMode) {
+    statusMsg.textContent = '🔍 自动检测 VIS...';
+    mode = autoDetectVIS();
+    if (mode) {
+      selectedMode = mode;
+      decodeBtn.disabled = false;
+      statusMsg.textContent = `✅ 自动检测: VIS → ${mode.name}`;
+    } else {
+      statusMsg.textContent = '⚠️ 未能检测到 VIS，请手动选择模式';
+      return;
+    }
+  }
+  if (!mode) { statusMsg.textContent = '⚠️ 请选择模式'; return; }
 
   statusMsg.textContent = `🖼️ 状态机流式解码中 ${mode.name}...`;
 
   setTimeout(() => {
     try {
-      const imageData = decodeSSTV(samples, sr, mode, freqCanvas._freqs);
+      const imageData = decodeSSTV(samples, sr, mode, freqCanvas._freqs, !isAutoMode);
       if (imageData) {
         renderImage(imageData);
-        drawOverlaySegments(imageData);
-        statusMsg.textContent = `✅ 解码完成: ${mode.name} (${mode.lines}×${mode.cols})`;
+        drawOverlayPatterns(imageData);
+        // 提取 VIS code 用于显示（7位数据码）
+        const visCode = extractVisCodeFromPatterns(imageData.visOverlay?.visBitPatterns);
+        const visBin = '0b' + visCode.toString(2).padStart(7, '0');
+        statusMsg.textContent = `✅ 解码完成: VIS ${visBin}(${visCode}) ${mode.name} (${mode.lines}×${mode.cols})`;
       } else {
         statusMsg.textContent = '❌ 解码失败，数据不足';
       }
@@ -220,19 +233,15 @@ decodeBtn.addEventListener('click', () => {
   }, 50);
 });
 
-// ═══════════════════════════════════════════
-// 6. Canvas 渲染
-// ═══════════════════════════════════════════
+// === Canvas 渲染 ===
 function renderImage(imageData) {
   imageCanvas.width = imageData.width;
   imageCanvas.height = imageData.height;
   ictx.putImageData(new ImageData(imageData.pixels, imageData.width, imageData.height), 0, 0);
 }
 
-/**
- * 在频率图上叠画解析范围
- */
-function drawOverlaySegments(data) {
+// 在频率图上叠画解析范围
+function drawOverlayPatterns(data) {
   if (!freqCanvas._totalDurationMs) return;
 
   overlayCanvas.width = freqCanvas.width;
@@ -245,50 +254,122 @@ function drawOverlaySegments(data) {
   const minF = 1000, maxF = 2500;
 
   const freqToY = f => freqAreaH - ((f - minF) / (maxF - minF)) * freqAreaH;
-  const allSegments = [];
+  const allPatterns = [];
 
-  // 状态机实时匹配到的行同步脉冲 (1200Hz ± 250)
-  if (data.syncSegments) {
-    for (const seg of data.syncSegments) {
-      allSegments.push({
-        ...seg,
-        color: 'rgba(255, 68, 68, 0.4)',
-        label: 'sync',
-        y0: Math.max(0, freqToY(1200 + 250)),
-        y1: Math.min(freqAreaH, freqToY(1200 - 250))
-      });
+  // 辅助：从 range 生成 y0/y1
+  const rangeY = (r) => ({
+    y0: Math.max(0, freqToY(r[1])),
+    y1: Math.min(freqAreaH, freqToY(r[0]))
+  });
+
+  // 状态机实时匹配到的行同步脉冲
+  if (data.syncPatterns) {
+    const { color, range } = patternStyles.sync;
+    const y = rangeY(range);
+    for (const p of data.syncPatterns) {
+      allPatterns.push({ ...p, color, label: 'sync', ...y });
     }
   }
 
   // 状态机捕获到的图像前导信号
-  if (data.visOverlay && data.visOverlay.leaderSegments) {
-    for (const seg of data.visOverlay.leaderSegments) {
-      allSegments.push({
-        ...seg,
-        color: 'rgba(72, 128, 255, 0.35)',
-        label: 'leader',
-        y0: Math.max(0, freqToY(1900 + 150)),
-        y1: Math.min(freqAreaH, freqToY(1900 - 150))
-      });
+  if (data.visOverlay && data.visOverlay.leaderTonePatterns) {
+    const { color, range } = patternStyles.leaderTone;
+    const y = rangeY(range);
+    for (const p of data.visOverlay.leaderTonePatterns) {
+      allPatterns.push({ ...p, color, label: 'leaderTone', ...y });
     }
   }
 
-  if (allSegments.length === 0) return;
+  // VIS bit 段
+  if (data.visOverlay && data.visOverlay.visBitPatterns) {
+    for (const p of data.visOverlay.visBitPatterns) {
+      const style = patternStyles[p.type] || patternStyles.visBit_0;
+      const bitVal = p.type === 'visBit_1' ? '1' : '0';
+      const bitLabel = `b${p.bitIdx}=${bitVal}`;
+      allPatterns.push({ ...p, color: style.color, label: bitLabel, ...rangeY(style.range) });
+    }
+  }
+
+  // VIS break
+  if (data.visOverlay && data.visOverlay.leaderBreakPattern) {
+    const { color, range } = patternStyles.leaderBreak;
+    const y = rangeY(range);
+    allPatterns.push({ ...data.visOverlay.leaderBreakPattern, color, label: 'break', ...y });
+  }
+
+  // VIS start
+  if (data.visOverlay && data.visOverlay.visStartPattern) {
+    const { color, range } = patternStyles.visStart;
+    const y = rangeY(range);
+    allPatterns.push({ ...data.visOverlay.visStartPattern, color, label: 'visStart', ...y });
+  }
+
+  // VIS stop
+  if (data.visOverlay && data.visOverlay.visStopPattern) {
+    const { color, range } = patternStyles.visStop;
+    const y = rangeY(range);
+    allPatterns.push({ ...data.visOverlay.visStopPattern, color, label: 'visStop', ...y });
+  }
+
+  // 颜色识别段（第二状态机已知具体颜色分量）
+  if (data.colorPatterns) {
+    for (const p of data.colorPatterns) {
+      const cs = patternStyles['comp_' + (p.label || 'Y')] || patternStyles.color;
+      const y = rangeY(cs.range);
+      allPatterns.push({ ...p, color: cs.color, ...y });
+    }
+  }
+
+  if (allPatterns.length === 0) return;
 
   octx.save();
-  for (const seg of allSegments) {
-    const x0 = (seg.t0 / totalDurationMs) * canvasWidth;
-    const x1 = (seg.t1 / totalDurationMs) * canvasWidth;
+  for (const p of allPatterns) {
+    const x0 = (p.t0 / totalDurationMs) * canvasWidth;
+    const x1 = (p.t1 / totalDurationMs) * canvasWidth;
     const w = Math.max(1, x1 - x0);
-    const y = seg.y0;
-    const h = Math.max(1, seg.y1 - seg.y0);
+    const y = p.y0;
+    const h = Math.max(1, p.y1 - p.y0);
 
-    octx.fillStyle = seg.color;
+    octx.fillStyle = p.color;
     octx.fillRect(x0, y, w, h);
+  }
 
-    octx.strokeStyle = seg.color.replace(/[\d.]+\)$/, '0.7)');
-    octx.lineWidth = 0.5;
-    octx.strokeRect(x0, y, w, h);
+  // 在分量段顶部画文字标签
+  octx.font = '9px monospace';
+  octx.textAlign = 'center';
+  octx.textBaseline = 'top';
+  for (const p of allPatterns) {
+    if (!p.label) continue;
+    const x0 = (p.t0 / totalDurationMs) * canvasWidth;
+    const x1 = (p.t1 / totalDurationMs) * canvasWidth;
+    const w = x1 - x0;
+    const cx = (x0 + x1) / 2;
+    octx.save();
+    octx.beginPath();
+    octx.rect(x0, p.y0, w, p.y1 - p.y0);
+    octx.clip();
+    octx.fillStyle = '#aaa';
+    if (w < 18) {
+      octx.translate(cx, p.y0 + 4);
+      octx.rotate(Math.PI / 2);
+      octx.textAlign = 'left';
+      octx.textBaseline = 'middle';
+      octx.fillText(p.label, 0, 0);
+    } else {
+      const labelY = Math.max(2, p.y0 + 2);
+      octx.fillText(p.label, cx, labelY);
+    }
+    octx.restore();
   }
   octx.restore();
 }
+
+// 从 visBitPatterns 提取 VIS 数据码值（7位，不含校验位）
+function extractVisCodeFromPatterns(visBitPatterns) {
+  if (!visBitPatterns || visBitPatterns.length < 7) return 0;
+  const bits = visBitPatterns.map(p =>
+    Math.abs(p.freq - freq_visBit_1) < Math.abs(p.freq - freq_visBit_0) ? 1 : 0
+  );
+  return (bits[0] << 6) | (bits[1] << 5) | (bits[2] << 4) | (bits[3] << 3) | (bits[4] << 2) | (bits[5] << 1) | bits[6];
+}
+

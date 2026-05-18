@@ -1,36 +1,24 @@
 ﻿/**
- * SSTV 解码引擎 — 纯解析逻辑，无 DOM 依赖
+ * SSTV 解码引擎 — 两层状态机
+ *   第一层：freqs → patterns（纯序列识别）
+ *   第二层：patterns → pixels（解码生成图片）
  * 导出: decodeSSTV
  */
-import { visMap, freq_sync, freq_black, freq_white, freq_leader, freq_VIS_bit_0, freq_VIS_bit_1 } from './sstvModes.config.js';
-import { audioToFreqs } from './freqAnalyzer.js';
+import { visMap, freq_colorBlack, freq_colorWhite, freq_visBit_0, freq_visBit_1, getPatternMatchRule_sync } from './sstvModes.config.js';
+import { audioToFreqs } from './audioToFreqs.js';
+import { freqsToPatterns } from './freqsToPatterns.js';
 
-// 检查从当前索引开始的频率是否匹配目标关键序列
-function checkSequence(freqs, startIdx, targetFreq, tolerance, minDurationMs) {
-  if (startIdx >= freqs.length) return false;
-  const startTime = freqs[startIdx].time;
-  let i = startIdx;
-  while (i < freqs.length && Math.abs(freqs[i].freq - targetFreq) <= tolerance) {
-    if (freqs[i].time - startTime >= minDurationMs) return true;
-    i++;
-  }
-  return false;
-}
+// ═══════════════════════════════════════
+// 第二层：patterns + 原始 freqs → pixels
+// ═══════════════════════════════════════
+function patternsToPixels(freqs, patterns, activeMode, visBitPatterns, lockMode) {
+  const totalLines = activeMode.headerLines + (activeMode.visLines || activeMode.lines);
+  let { compOrder, compMs } = getCompositionInfo(activeMode, activeMode.syncMs);
+  let pixels = new Uint8ClampedArray(activeMode.cols * totalLines * 4);
 
-/**
- * 解码 SSTV 图片 (基于状态机与流式时间指针)
- */
-export function decodeSSTV(samples, sr, mode, freqs) {
-  freqs = freqs || audioToFreqs(samples, sr);
-  if (!freqs || freqs.length < 100) return null;
-
-  const { headerLines = 0, visLines, lines, cols, syncMs = 0, format } = mode;
-  const totalLines = headerLines + (visLines || lines);
-
-  const { compOrder, compMs, compGapMs } = getCompositionInfo(mode, syncMs);
-  const pixels = new Uint8ClampedArray(cols * totalLines * 4);
-  const syncSegments = [];
-  const overlaySegments = [];
+  const syncPatterns = [];
+  const compPatterns = [];
+  const colorPatterns = [];
 
   const ycrcb2rgb = (yy, cr, cb) => {
     const cr2 = cr - 128, cb2 = cb - 128;
@@ -41,87 +29,168 @@ export function decodeSSTV(samples, sr, mode, freqs) {
     ];
   };
 
-  // 状态机核心控制变量
-  let state = 'SEARCH_LEADER'; // SEARCH_LEADER, DECODE_LINES
   let rowIdx = 0;
   let compIdx = 0;
   let compStartTime = 0;
+  let compActualStart = 0;   // comp 段第一个 color 点的实际时间
+  let rowBufY = new Uint8Array(activeMode.cols);
+  let rowBufCr = new Uint8Array(activeMode.cols);
+  let rowBufCb = new Uint8Array(activeMode.cols);
+  let firstSyncSeen = false;
 
-  // 行颜色缓存
-  const rowBufY = new Uint8Array(cols);
-  const rowBufCr = new Uint8Array(cols);
-  const rowBufCb = new Uint8Array(cols);
+  // 将当前累积的 comp 段写入 compPatterns（用实际时间范围）
+  function flushComp() {
+    if (compActualStart > 0) {
+      const rawLabel = compOrder[compIdx];
+      const displayLabel = rawLabel === 'C' ? (rowIdx % 2 === 0 ? 'Cr' : 'Cb') : rawLabel;
+      compPatterns.push({
+        t0: compActualStart,
+        t1: compStartTime,  // 当前点时间作为结束
+        type: 'comp',
+        label: displayLabel,
+        rowIdx,
+        compIdx,
+        key: `${rowIdx}_${compIdx}`
+      });
+      compActualStart = 0;
+    }
+  }
 
-  let i = 0;
-  while (i < freqs.length) {
-    const current = freqs[i];
-
-    // 1. 任何状态下检测到持续的 Leader 信号 -> 视为新图像/强切入，重置状态机
-    if (checkSequence(freqs, i, freq_leader, 150, 100)) {
-      while (i < freqs.length && Math.abs(freqs[i].freq - freq_leader) <= 150) i++;
-
-      // 跳过 VIS 传输编码耗时 (标准约 300ms)
-      const visStartT = freqs[Math.min(i, freqs.length - 1)].time;
-      while (i < freqs.length && freqs[i].time - visStartT < 300) i++;
-
-      state = 'DECODE_LINES';
-      rowIdx = 0;
-      compIdx = 0;
-      compStartTime = freqs[Math.min(i, freqs.length - 1)].time;
+  for (const p of patterns) {
+    const pType = p.type;
+    if (pType.startsWith('leaderTone') || pType === 'break' || pType.startsWith('visStart') || pType.startsWith('visBit_') || pType.startsWith('visStop')) {
       continue;
     }
 
-    if (state === 'DECODE_LINES') {
-      // 2. 检测行同步信号 (Sync Pulse) -> 手动对齐并换行
-      if (syncMs > 0 && checkSequence(freqs, i, freq_sync, 150, syncMs * 0.4)) {
-        const syncStart = current.time;
-        while (i < freqs.length && Math.abs(freqs[i].freq - freq_sync) <= 150) i++;
-        const syncEnd = freqs[Math.min(i, freqs.length - 1)].time;
-
-        syncSegments.push({ t0: syncStart, t1: syncEnd, type: 'sync' });
-
-        writeRowPixels(pixels, cols, rowIdx, rowBufY, rowBufCr, rowBufCb, format, ycrcb2rgb);
-        compIdx = 0;
-        rowIdx++;
-        if (rowIdx >= totalLines) break;
-
-        compStartTime = syncEnd;
-        continue;
+    if (pType === 'sync') {
+      firstSyncSeen = true;
+      const t0 = freqs[p.startIdx].time;
+      const t1 = freqs[p.endIdx - 1].time;
+      syncPatterns.push({ t0, t1, type: 'sync' });
+      if (rowIdx < totalLines) {
+        writeRowPixels(pixels, activeMode.cols, rowIdx, rowBufY, rowBufCr, rowBufCb, activeMode.format, ycrcb2rgb);
       }
-
-      // 3. 超时强制换行/换分量保护 (满数据量丢包自恢复机制)
-      if (current.time - compStartTime >= compMs[compIdx]) {
-        compStartTime += compMs[compIdx];
-        compIdx++;
-        if (compIdx >= compOrder.length) {
-          writeRowPixels(pixels, cols, rowIdx, rowBufY, rowBufCr, rowBufCb, format, ycrcb2rgb);
-          compIdx = 0;
-          rowIdx++;
-        }
-        if (rowIdx >= totalLines) break;
-      }
-
-      // 4. 普通序列：根据当前时间偏移，计算像素索引并填入缓存
-      const bufInfo = resolveCompBuffer(compOrder[compIdx], rowIdx);
-      const elapsed = current.time - compStartTime;
-      const px = Math.floor((elapsed / compMs[compIdx]) * cols);
-
-      if (px >= 0 && px < cols) {
-        const val = Math.max(0, Math.min(255, Math.round((current.freq - freq_black) / (freq_white - freq_black) * 255)));
-        if (bufInfo.target === 'Y') rowBufY[px] = val;
-        else if (bufInfo.target === 'Cr') rowBufCr[px] = val;
-        else if (bufInfo.target === 'Cb') rowBufCb[px] = val;
-      }
+      flushComp();
+      compIdx = 0;
+      rowIdx++;
+      if (rowIdx >= totalLines) break;
+      compStartTime = t1;
+      continue;
     }
 
-    i++;
+    if (pType === 'color') {
+      if (!firstSyncSeen) continue;
+      // 合并段：按 comp 边界拆分，每段附正确的 label
+      for (let fi = p.startIdx; fi < p.endIdx; fi++) {
+        const t0 = freqs[fi].time;
+        const elapsedInComp = t0 - compStartTime;
+        if (elapsedInComp >= compMs[compIdx]) {
+          flushComp();
+          compStartTime = t0;
+          compIdx++;
+          if (compIdx >= compOrder.length) {
+            writeRowPixels(pixels, activeMode.cols, rowIdx, rowBufY, rowBufCr, rowBufCb, activeMode.format, ycrcb2rgb);
+            compIdx = 0;
+            rowIdx++;
+          }
+          if (rowIdx >= totalLines) break;
+        }
+
+        if (compActualStart === 0) {
+          compActualStart = t0;
+        }
+
+        // 每个频点都记录所在 comp 的颜色段
+        const rawLabel = compOrder[compIdx];
+        const displayLabel = rawLabel === 'C' ? (rowIdx % 2 === 0 ? 'Cr' : 'Cb') : rawLabel;
+        const lastCP = colorPatterns[colorPatterns.length - 1];
+        if (lastCP && lastCP.label === displayLabel && lastCP.t1 === freqs[fi - 1]?.time) {
+          lastCP.t1 = t0;
+        } else {
+          colorPatterns.push({ t0, t1: t0, type: 'color', label: displayLabel });
+        }
+
+        const val = Math.max(0, Math.min(255, Math.round((freqs[fi].freq - freq_colorBlack) / (freq_colorWhite - freq_colorBlack) * 255)));
+        const bufInfo = resolveCompBuffer(compOrder[compIdx], rowIdx);
+        const px = Math.floor((elapsedInComp / compMs[compIdx]) * activeMode.cols);
+        if (px >= 0 && px < activeMode.cols) {
+          if (bufInfo.target === 'Y') rowBufY[px] = val;
+          else if (bufInfo.target === 'Cr') rowBufCr[px] = val;
+          else if (bufInfo.target === 'Cb') rowBufCb[px] = val;
+        }
+      }
+    }
   }
 
-  return { pixels, width: cols, height: totalLines, syncSegments, overlaySegments };
+  // 最后一个未关闭的 comp 段
+  flushComp();
+
+  return { pixels, syncPatterns, compPatterns, colorPatterns, rowIdx };
+}
+
+export function decodeSSTV(samples, sr, mode, freqs, lockMode = false) {
+  freqs = freqs || audioToFreqs(samples, sr);
+  if (!freqs || freqs.length < 100) return null;
+
+  // ── 第一层：freqs → patterns（已合并） ──
+  const syncRule = getPatternMatchRule_sync(mode.syncMs);
+  const { patterns, leaderTonePatterns, visBitPatterns } = freqsToPatterns(freqs, syncRule);
+
+  // 解析 visCode
+  let activeMode = mode;
+  if (visBitPatterns.length >= 7) {
+    const bits = visBitPatterns.map(p =>
+      Math.abs(p.freq - freq_visBit_1) < Math.abs(p.freq - freq_visBit_0) ? 1 : 0
+    );
+    const dataBits = (bits[0] << 6) | (bits[1] << 5) | (bits[2] << 4) | (bits[3] << 3) | (bits[4] << 2) | (bits[5] << 1) | bits[6];
+    const parityBit = bits[7] || 0;
+    const finalVis = (dataBits << 1) | parityBit;
+    const matchedModes = visMap.get(finalVis) || visMap.get(dataBits << 1);
+    if (!lockMode && matchedModes && matchedModes.length > 0) {
+      activeMode = matchedModes[0];
+    }
+  }
+
+  // ── 第二层：patterns → pixels ──
+  const { pixels, syncPatterns, compPatterns, colorPatterns, rowIdx } = patternsToPixels(freqs, patterns, activeMode, visBitPatterns, lockMode);
+
+  const totalLines = activeMode.headerLines + (activeMode.visLines || activeMode.lines);
+
+  // 构建 visOverlay
+  const visOverlay = {
+    leaderTonePatterns,
+    visBitPatterns,
+    leaderBreakPattern: null,
+    visStartPattern: null,
+    visStopPattern: null
+  };
+  for (const p of patterns) {
+    if (p.type === 'break' && !visOverlay.leaderBreakPattern) {
+      visOverlay.leaderBreakPattern = { t0: freqs[p.startIdx].time, t1: freqs[p.endIdx - 1].time, type: 'leaderBreak' };
+    }
+    if (p.type === 'visStart' && !visOverlay.visStartPattern) {
+      visOverlay.visStartPattern = { t0: freqs[p.startIdx].time, t1: freqs[p.endIdx - 1].time, type: 'visStart' };
+    }
+    if (p.type === 'visStop' && !visOverlay.visStopPattern) {
+      visOverlay.visStopPattern = { t0: freqs[p.startIdx].time, t1: freqs[p.endIdx - 1].time, type: 'visStop' };
+    }
+  }
+
+  return {
+    pixels,
+    width: activeMode.cols,
+    height: totalLines,
+    syncPatterns,
+    compPatterns,
+    colorPatterns,
+    visOverlay,
+    annotation: patterns,
+    autoDetectedMode: activeMode
+  };
 }
 
 // ═══════════════════════════════════════════
-// 3. 辅助功能 (保持原逻辑结构)
+// 4. 辅助功能 (保持原结构)
 // ═══════════════════════════════════════════
 
 function getCompositionInfo(mode, syncMs) {
