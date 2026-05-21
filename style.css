@@ -14,18 +14,34 @@ body {
 
 .freq-container {
   width: 100%;
-  height: 20rem;
+  height: 30rem;
   overflow-x: auto;
   overflow-y: hidden;
   border: 1px solid #ccc;
   border-radius: 0.5rem;
   position: relative;
+  white-space: nowrap;
 }
 
-#freqCanvas,
-#overlayCanvas {
+.freq-seg-wrapper {
+  display: inline-block;
+  vertical-align: top;
+  position: relative;
   height: 100%;
+  /* 宽度由频率 canvas 自然宽度决定，不再用内联 style.width */
+}
+
+.freq-seg-wrapper canvas {
+  display: block;
+  height: 100%;
+  width: auto;
+}
+
+/* overlay canvas 叠在频率 canvas 上面 */
+.freq-seg-wrapper canvas + canvas {
   position: absolute;
+  top: 0;
+  left: 0;
 }
 
 #imageCanvas {

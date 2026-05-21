@@ -4,17 +4,76 @@
  *   第二层：patterns → pixels（解码生成图片）
  * 导出: decodeSSTV
  */
-import { visMap, freq_colorBlack, freq_colorWhite, freq_visBit_0, freq_visBit_1, getPatternMatchRule_sync } from './sstvModes.config.js';
+import { visMap, freq_colorBlack, freq_colorWhite, patterns as patternDefs } from './sstvModes.config.js';
 import { audioToFreqs } from './audioToFreqs.js';
 import { freqsToPatterns } from './freqsToPatterns.js';
+
+// 解析 color 的 layout 数组
+// layout 支持: "newLine", "crossNextLine", "crossPrevLine", "crossCol"
+// 返回 { newline: boolean, crossNext: boolean, crossPrev: boolean, scaleW: 1|2 }
+function parseLayout(layoutArr) {
+  let newline = false, crossNext = false, crossPrev = false, scaleW = 1;
+  if (layoutArr) {
+    for (const item of layoutArr) {
+      if (item === 'newLine') newline = true;
+      if (item === 'crossNextLine') crossNext = true;
+      if (item === 'crossPrevLine') crossPrev = true;
+      if (item === 'crossCol') scaleW = 2;
+    }
+  }
+  return { newline, crossNext, crossPrev, scaleW };
+}
+
+// 从 mode.sequence 扁平化提取颜色分量顺序和参数
+function extractModeColorInfo(mode) {
+  const colorSteps = [];
+  function walk(seq) {
+    for (const step of seq) {
+      if (step.type === 'color') {
+        const { newline, crossNext, crossPrev, scaleW } = parseLayout(step.layout);
+        colorSteps.push({ channel: step.color, newline, crossNext, crossPrev, scaleW, duration: step.duration, rawTag: step.color });
+      } else if (step.type === 'loop') {
+        walk(step.sequence);
+      }
+    }
+  }
+  walk(mode.sequence);
+  return colorSteps;
+}
+
+// 从 colorSteps 推断 format
+function inferFormat(colorSteps) {
+  const channels = colorSteps.map(s => s.channel);
+  const hasY = channels.includes('Y');
+  const hasCr = channels.includes('Cr');
+  const hasCb = channels.includes('Cb');
+  const hasR = channels.includes('R');
+  const hasG = channels.includes('G');
+  const hasB = channels.includes('B');
+  if (hasCr && hasCb && hasY) return 'YCrCb';
+  if (hasR && hasG && hasB) {
+    if (channels.indexOf('G') < channels.indexOf('R')) return 'RGB-scottie';
+    return 'RGB';
+  }
+  if (hasY && !hasCr && !hasCb && !hasR && !hasG && !hasB) return 'BW';
+  return 'RGB';
+}
 
 // ═══════════════════════════════════════
 // 第二层：patterns + 原始 freqs → pixels
 // ═══════════════════════════════════════
-function patternsToPixels(freqs, patterns, activeMode, visBitPatterns, lockMode) {
-  const totalLines = activeMode.headerLines + (activeMode.visLines || activeMode.lines);
-  let { compOrder, compMs } = getCompositionInfo(activeMode, activeMode.syncMs);
-  let pixels = new Uint8ClampedArray(activeMode.cols * totalLines * 4);
+// 核心思路：
+//   从 config 的 sequence 中提取理论 colorSteps 顺序（扁平化，去掉 sync/porch 等非 color 段）。
+//   遍历 freqsToPatterns 产出的 patterns，每个 color pattern 对应理论序列中的一个 colorStep。
+//   按理论 duration 确定列数（stepCols = cols / scaleW），pattern 实际数据长了截断、短了留黑(0)。
+//   换行由 color tag 的 _newline 后缀控制：遇到带 _newline 的 color 时先 writeRow 再填充。
+//   scaleH=2 的颜色分量（如 Cr_2w2h）：解码时写入当前行，同时把数据暂存到 pending，在新行创建时再写入下一行。
+function patternsToPixels(freqs, patterns, activeMode) {
+  const totalLines = activeMode.lines;
+  const cols = activeMode.cols;
+  const colorSteps = extractModeColorInfo(activeMode);
+  const format = inferFormat(colorSteps);
+  let pixels = new Uint8ClampedArray(cols * totalLines * 4);
 
   const syncPatterns = [];
   const compPatterns = [];
@@ -30,236 +89,359 @@ function patternsToPixels(freqs, patterns, activeMode, visBitPatterns, lockMode)
   };
 
   let rowIdx = 0;
-  let compIdx = 0;
-  let compStartTime = 0;
-  let compActualStart = 0;   // comp 段第一个 color 点的实际时间
-  let rowBufY = new Uint8Array(activeMode.cols);
-  let rowBufCr = new Uint8Array(activeMode.cols);
-  let rowBufCb = new Uint8Array(activeMode.cols);
+  // colorStepIndex: 当前消费到理论 colorSteps 序列的哪个位置（跨行不重置，全局递增）
+  let colorStepIndex = 0;
+  let rowBufY = new Uint8Array(cols);
+  let rowBufCr = new Uint8Array(cols);
+  let rowBufCb = new Uint8Array(cols);
+  // 上一行的行缓冲区（供 crossPrevLine 回写）
+  let prevRowBufY = null;
+  let prevRowBufCr = null;
+  let prevRowBufCb = null;
+  // crossNextLine 暂存：当前行解码时暂存，在 doNewline 时写入下一行
+  let pendingNextY = null;
+  let pendingNextCr = null;
+  let pendingNextCb = null;
+  // crossPrevLine 是否修改了 prevRowBuf（需要 rewritePrevRow）
+  let prevRowDirty = false;
   let firstSyncSeen = false;
 
-  // 将当前累积的 comp 段写入 compPatterns（用实际时间范围）
-  function flushComp() {
-    if (compActualStart > 0) {
-      const rawLabel = compOrder[compIdx];
-      const displayLabel = rawLabel === 'C' ? (rowIdx % 2 === 0 ? 'Cr' : 'Cb') : rawLabel;
-      compPatterns.push({
-        t0: compActualStart,
-        t1: compStartTime,  // 当前点时间作为结束
-        type: 'comp',
-        label: displayLabel,
-        rowIdx,
-        compIdx,
-        key: `${rowIdx}_${compIdx}`
-      });
-      compActualStart = 0;
+  function writeRow() {
+    if (!firstSyncSeen) return;
+    if (rowIdx >= totalLines) return;
+    for (let x = 0; x < cols; x++) {
+      const idx = (rowIdx * cols + x) * 4;
+      if (format === 'BW') {
+        pixels[idx] = pixels[idx + 1] = pixels[idx + 2] = rowBufY[x];
+      } else if (format === 'RGB' || format === 'RGB-scottie') {
+        pixels[idx] = rowBufY[x];
+        pixels[idx + 1] = rowBufCr[x];
+        pixels[idx + 2] = rowBufCb[x];
+      } else if (format === 'YCrCb') {
+        const [r, g, b] = ycrcb2rgb(rowBufY[x], rowBufCr[x] || 128, rowBufCb[x] || 128);
+        pixels[idx] = r; pixels[idx + 1] = g; pixels[idx + 2] = b;
+      }
+      pixels[idx + 3] = 255;
+    }
+  }
+
+  // 重新写入上一行（crossPrevLine 更新了 prevRowBuf 后调用）
+  function rewritePrevRow() {
+    if (rowIdx === 0) return;
+    const prevRow = rowIdx - 1;
+    for (let x = 0; x < cols; x++) {
+      const idx = (prevRow * cols + x) * 4;
+      if (format === 'BW') {
+        pixels[idx] = pixels[idx + 1] = pixels[idx + 2] = prevRowBufY[x];
+      } else if (format === 'RGB' || format === 'RGB-scottie') {
+        pixels[idx] = prevRowBufY[x];
+        pixels[idx + 1] = prevRowBufCr[x];
+        pixels[idx + 2] = prevRowBufCb[x];
+      } else if (format === 'YCrCb') {
+        const [r, g, b] = ycrcb2rgb(prevRowBufY[x], prevRowBufCr[x] || 128, prevRowBufCb[x] || 128);
+        pixels[idx] = r; pixels[idx + 1] = g; pixels[idx + 2] = b;
+      }
+      pixels[idx + 3] = 255;
+    }
+  }
+
+  function doNewline() {
+    writeRow();
+    // crossPrevLine 修改了上一行，重新渲染
+    if (prevRowDirty) {
+      rewritePrevRow();
+      prevRowDirty = false;
+    }
+    rowIdx++;
+    // 保存当前行作为 prevRowBuf（供后续 crossPrevLine 回写）
+    prevRowBufY = new Uint8Array(rowBufY);
+    prevRowBufCr = new Uint8Array(rowBufCr);
+    prevRowBufCb = new Uint8Array(rowBufCb);
+    // 清空当前行缓冲区，为下一行做准备
+    rowBufY.fill(0);
+    rowBufCr.fill(128);
+    rowBufCb.fill(128);
+    // 把 crossNextLine 暂存的数据写入新行（下一行）
+    if (rowIdx < totalLines) {
+      if (pendingNextY) {
+        for (let x = 0; x < cols; x++) if (pendingNextY[x]) rowBufY[x] = pendingNextY[x];
+        pendingNextY = null;
+      }
+      if (pendingNextCr) {
+        for (let x = 0; x < cols; x++) if (pendingNextCr[x]) rowBufCr[x] = pendingNextCr[x];
+        pendingNextCr = null;
+      }
+      if (pendingNextCb) {
+        for (let x = 0; x < cols; x++) if (pendingNextCb[x]) rowBufCb[x] = pendingNextCb[x];
+        pendingNextCb = null;
+      }
+    }
+  }
+
+  // 用理论 duration 解析一个 color pattern，填充到当前行的对应分量缓冲区
+  // 以像素列为基准：每个像素列对应一个时间窗口 [t_start + px*dur/stepCols, t_start + (px+1)*dur/stepCols)，
+  // 落入该窗口的采样点取平均；若窗口内无采样点，用最近邻采样点。
+  function fillColorFromPattern(p, cs) {
+    const stepDur = cs.duration;
+    const stepCols = Math.floor(cols / cs.scaleW);
+    const ch = cs.channel;
+    const colorStartTime = freqs[p.startIdx].time; // pattern 的实际起始时间
+
+    // 收集该 pattern 内所有频点的 (time, freq)
+    const points = [];
+    for (let fi = p.startIdx; fi < p.endIdx; fi++) {
+      points.push({ t: freqs[fi].time, freq: freqs[fi].freq });
+    }
+    if (points.length === 0) return;
+
+    const freqToVal = (freq) => Math.max(0, Math.min(255, Math.round((freq - freq_colorBlack) / (freq_colorWhite - freq_colorBlack) * 255)));
+
+    // 决定写入哪个行缓冲区
+    function getBuf(channel) {
+      if (channel === 'Y' || channel === 'R') return rowBufY;
+      if (channel === 'Cr' || channel === 'G') return rowBufCr;
+      if (channel === 'Cb' || channel === 'B') return rowBufCb;
+      return null;
+    }
+
+    // crossPrevLine 时写入上一行缓冲区
+    function getPrevBuf(channel) {
+      if (channel === 'Y' || channel === 'R') return prevRowBufY;
+      if (channel === 'Cr' || channel === 'G') return prevRowBufCr;
+      if (channel === 'Cb' || channel === 'B') return prevRowBufCb;
+      return null;
+    }
+
+    // 为每个像素列计算值
+    for (let px = 0; px < stepCols; px++) {
+      const winStart = colorStartTime + (px / stepCols) * stepDur;
+      const winEnd = colorStartTime + ((px + 1) / stepCols) * stepDur;
+
+      // 找到落入窗口 [winStart, winEnd) 的采样点
+      let sum = 0, cnt = 0;
+      // points 按时间有序，用二分找起始位置
+      let lo = 0, hi = points.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (points[mid].t < winStart) lo = mid + 1;
+        else hi = mid;
+      }
+      for (let i = lo; i < points.length && points[i].t < winEnd; i++) {
+        sum += points[i].freq;
+        cnt++;
+      }
+
+      let val;
+      if (cnt > 0) {
+        val = freqToVal(sum / cnt);
+      } else {
+        // 窗口内无采样点，找最近邻
+        let nearestFreq;
+        if (lo === 0) {
+          nearestFreq = points[0].freq;
+        } else if (lo >= points.length) {
+          nearestFreq = points[points.length - 1].freq;
+        } else {
+          const distPrev = winStart - points[lo - 1].t;
+          const distNext = points[lo].t - winStart;
+          nearestFreq = distPrev <= distNext ? points[lo - 1].freq : points[lo].freq;
+        }
+        val = freqToVal(nearestFreq);
+      }
+
+      // 当前行
+      const bufCur = getBuf(ch);
+      if (bufCur) {
+        bufCur[px * cs.scaleW] = val;
+        if (cs.scaleW === 2 && px * 2 + 1 < cols) bufCur[px * 2 + 1] = val;
+      }
+
+      // crossNextLine: 暂存到 pendingNext，在下次 doNewline 时写入下一行
+      if (cs.crossNext) {
+        let pendingNext;
+        if (ch === 'Y' || ch === 'R') { if (!pendingNextY) pendingNextY = new Uint8Array(cols); pendingNext = pendingNextY; }
+        else if (ch === 'Cr' || ch === 'G') { if (!pendingNextCr) pendingNextCr = new Uint8Array(cols); pendingNext = pendingNextCr; }
+        else if (ch === 'Cb' || ch === 'B') { if (!pendingNextCb) pendingNextCb = new Uint8Array(cols); pendingNext = pendingNextCb; }
+        if (pendingNext) {
+          pendingNext[px * cs.scaleW] = val;
+          if (cs.scaleW === 2 && px * 2 + 1 < cols) pendingNext[px * 2 + 1] = val;
+        }
+      }
+
+      // crossPrevLine: 写入上一行缓冲区（之后 rewritePrevRow 重新渲染上一行）
+      if (cs.crossPrev) {
+        const bufPrev = getPrevBuf(ch);
+        if (bufPrev) {
+          bufPrev[px * cs.scaleW] = val;
+          if (cs.scaleW === 2 && px * 2 + 1 < cols) bufPrev[px * 2 + 1] = val;
+          prevRowDirty = true;
+        }
+      }
     }
   }
 
   for (const p of patterns) {
-    const pType = p.type;
-    if (pType.startsWith('leaderTone') || pType === 'break' || pType.startsWith('visStart') || pType.startsWith('visBit_') || pType.startsWith('visStop')) {
+    const pName = p.type;
+    // 跳过 VIS/leader 相关
+    if (pName.startsWith('leader') || pName.startsWith('visStart') || pName.startsWith('visBit_') || pName.startsWith('visStop') || pName === 'match') {
       continue;
     }
 
-    if (pType === 'sync') {
-      firstSyncSeen = true;
+    if (!pName.startsWith('color')) {
+      // 非 color 段（sync/porch/gap）→ 记录 overlay 信息，但不触发换行
       const t0 = freqs[p.startIdx].time;
       const t1 = freqs[p.endIdx - 1].time;
-      syncPatterns.push({ t0, t1, type: 'sync' });
-      if (rowIdx < totalLines) {
-        writeRowPixels(pixels, activeMode.cols, rowIdx, rowBufY, rowBufCr, rowBufCb, activeMode.format, ycrcb2rgb);
+      if (firstSyncSeen) {
+        const overlayName = pName === 'gap' ? 'gap' : 'sync';
+        let segFreqSum = 0, segCount = 0;
+        for (let fi = p.startIdx; fi < p.endIdx; fi++) { segFreqSum += freqs[fi].freq; segCount++; }
+        const segAvgFreq = segCount > 0 ? segFreqSum / segCount : 1200;
+        syncPatterns.push({ t0, t1, name: overlayName, style: patternDefs.sync.displayStyle, freqInfo: { freq: segAvgFreq } });
       }
-      flushComp();
-      compIdx = 0;
-      rowIdx++;
-      if (rowIdx >= totalLines) break;
-      compStartTime = t1;
+      firstSyncSeen = true;
       continue;
     }
 
-    if (pType === 'color') {
-      if (!firstSyncSeen) continue;
-      // 合并段：按 comp 边界拆分，每段附正确的 label
-      for (let fi = p.startIdx; fi < p.endIdx; fi++) {
-        const t0 = freqs[fi].time;
-        const elapsedInComp = t0 - compStartTime;
-        if (elapsedInComp >= compMs[compIdx]) {
-          flushComp();
-          compStartTime = t0;
-          compIdx++;
-          if (compIdx >= compOrder.length) {
-            writeRowPixels(pixels, activeMode.cols, rowIdx, rowBufY, rowBufCr, rowBufCb, activeMode.format, ycrcb2rgb);
-            compIdx = 0;
-            rowIdx++;
-          }
-          if (rowIdx >= totalLines) break;
-        }
+    // color 段
+    if (!firstSyncSeen) continue;
+    if (rowIdx >= totalLines) break;
+    if (colorStepIndex >= colorSteps.length) {
+      // 理论序列已经消费完，剩余 color pattern 跳过
+      continue;
+    }
 
-        if (compActualStart === 0) {
-          compActualStart = t0;
-        }
+    const cs = colorSteps[colorStepIndex];
 
-        // 每个频点都记录所在 comp 的颜色段
-        const rawLabel = compOrder[compIdx];
-        const displayLabel = rawLabel === 'C' ? (rowIdx % 2 === 0 ? 'Cr' : 'Cb') : rawLabel;
-        const lastCP = colorPatterns[colorPatterns.length - 1];
-        if (lastCP && lastCP.label === displayLabel && lastCP.t1 === freqs[fi - 1]?.time) {
-          lastCP.t1 = t0;
-        } else {
-          colorPatterns.push({ t0, t1: t0, type: 'color', label: displayLabel });
-        }
+    // 带 _newline 的 color：先换行再填充
+    if (cs.newline) {
+      doNewline();
+      if (rowIdx >= totalLines) break;
+    }
 
-        const val = Math.max(0, Math.min(255, Math.round((freqs[fi].freq - freq_colorBlack) / (freq_colorWhite - freq_colorBlack) * 255)));
-        const bufInfo = resolveCompBuffer(compOrder[compIdx], rowIdx);
-        const px = Math.floor((elapsedInComp / compMs[compIdx]) * activeMode.cols);
-        if (px >= 0 && px < activeMode.cols) {
-          if (bufInfo.target === 'Y') rowBufY[px] = val;
-          else if (bufInfo.target === 'Cr') rowBufCr[px] = val;
-          else if (bufInfo.target === 'Cb') rowBufCb[px] = val;
-        }
-      }
+    // 用于 overlay 的 comp 段
+    const compT0 = freqs[p.startIdx].time;
+    compPatterns.push({
+      t0: compT0,
+      t1: freqs[p.endIdx - 1].time,
+      type: 'comp',
+      label: cs.rawTag,
+      rowIdx,
+      compIdx: colorStepIndex
+    });
+
+    // 按理论 duration 解析 color pattern
+    fillColorFromPattern(p, cs);
+
+    // color overlay
+    const csStyle = patternDefs['color_' + cs.channel]?.displayStyle || null;
+    colorPatterns.push({
+      t0: compT0,
+      t1: freqs[p.endIdx - 1].time,
+      name: 'color',
+      label: cs.channel,
+      style: csStyle,
+      freqInfo: { freqThreshold: [freq_colorBlack, freq_colorWhite] }
+    });
+
+    colorStepIndex++;
+    // 理论序列消费完一轮后回绕（用于 loop 重复）
+    if (colorStepIndex >= colorSteps.length) {
+      colorStepIndex = 0;
     }
   }
 
-  // 最后一个未关闭的 comp 段
-  flushComp();
+  // 最后一行
+  writeRow();
 
-  return { pixels, syncPatterns, compPatterns, colorPatterns, rowIdx };
+  return { pixels, syncPatterns, compPatterns, colorPatterns, rowIdx: Math.min(rowIdx + 1, totalLines) };
 }
 
 export function decodeSSTV(samples, sr, mode, freqs, lockMode = false) {
   freqs = freqs || audioToFreqs(samples, sr);
   if (!freqs || freqs.length < 100) return null;
 
-  // ── 第一层：freqs → patterns（已合并） ──
-  const syncRule = getPatternMatchRule_sync(mode.syncMs);
-  const { patterns, leaderTonePatterns, visBitPatterns } = freqsToPatterns(freqs, syncRule);
+  // ── 第一层：freqs → patterns ──
+  const { patterns } = freqsToPatterns(freqs, mode);
 
-  // 解析 visCode
+  // 从 patterns 提取 visCode
   let activeMode = mode;
-  if (visBitPatterns.length >= 7) {
-    const bits = visBitPatterns.map(p =>
-      Math.abs(p.freq - freq_visBit_1) < Math.abs(p.freq - freq_visBit_0) ? 1 : 0
-    );
-    const dataBits = (bits[0] << 6) | (bits[1] << 5) | (bits[2] << 4) | (bits[3] << 3) | (bits[4] << 2) | (bits[5] << 1) | bits[6];
-    const parityBit = bits[7] || 0;
-    const finalVis = (dataBits << 1) | parityBit;
-    const matchedModes = visMap.get(finalVis) || visMap.get(dataBits << 1);
+  const visCode = extractVisCodeFromPatterns(patterns, freqs);
+  if (visCode != null) {
+    const matchedModes = visMap.get(visCode);
     if (!lockMode && matchedModes && matchedModes.length > 0) {
       activeMode = matchedModes[0];
     }
   }
 
-  // ── 第二层：patterns → pixels ──
-  const { pixels, syncPatterns, compPatterns, colorPatterns, rowIdx } = patternsToPixels(freqs, patterns, activeMode, visBitPatterns, lockMode);
-
-  const totalLines = activeMode.headerLines + (activeMode.visLines || activeMode.lines);
-
-  // 构建 visOverlay
-  const visOverlay = {
-    leaderTonePatterns,
-    visBitPatterns,
-    leaderBreakPattern: null,
-    visStartPattern: null,
-    visStopPattern: null
-  };
-  for (const p of patterns) {
-    if (p.type === 'break' && !visOverlay.leaderBreakPattern) {
-      visOverlay.leaderBreakPattern = { t0: freqs[p.startIdx].time, t1: freqs[p.endIdx - 1].time, type: 'leaderBreak' };
-    }
-    if (p.type === 'visStart' && !visOverlay.visStartPattern) {
-      visOverlay.visStartPattern = { t0: freqs[p.startIdx].time, t1: freqs[p.endIdx - 1].time, type: 'visStart' };
-    }
-    if (p.type === 'visStop' && !visOverlay.visStopPattern) {
-      visOverlay.visStopPattern = { t0: freqs[p.startIdx].time, t1: freqs[p.endIdx - 1].time, type: 'visStop' };
-    }
+  // 如果 auto-detected mode 和传入不同，重新跑第一层
+  if (activeMode !== mode) {
+    const { patterns: p2 } = freqsToPatterns(freqs, activeMode);
+    const result = patternsToPixels(freqs, p2, activeMode);
+    return buildResult(freqs, result, activeMode, p2);
   }
 
+  // ── 第二层：patterns → pixels ──
+  const result = patternsToPixels(freqs, patterns, activeMode);
+  return buildResult(freqs, result, activeMode, patterns);
+}
+
+// 从 patterns 提取 VIS code（7位数据 + 1位校验，返回 8位整数）
+function extractVisCodeFromPatterns(patterns, freqs) {
+  const visBits = patterns.filter(p => p.type === 'visBit_0' || p.type === 'visBit_1').sort((a, b) => (a.bitIdx ?? 0) - (b.bitIdx ?? 0));
+  if (visBits.length < 7) return null;
+  const bits = visBits.map(p => p.type === 'visBit_0' ? 0 : 1);
+  const dataBits = (bits[0] << 6) | (bits[1] << 5) | (bits[2] << 4) | (bits[3] << 3) | (bits[4] << 2) | (bits[5] << 1) | bits[6];
+  const parityBit = bits[7] || 0;
+  return (dataBits << 1) | parityBit;
+}
+
+function buildResult(freqs, result, activeMode, patterns) {
+  // 从 patterns 构建 visOverlay（供 UI 叠加层渲染）
+  const visOverlay = buildVisOverlayFromPatterns(patterns, freqs);
+
   return {
-    pixels,
+    pixels: result.pixels,
     width: activeMode.cols,
-    height: totalLines,
-    syncPatterns,
-    compPatterns,
-    colorPatterns,
+    height: activeMode.lines,
+    syncPatterns: result.syncPatterns,
+    compPatterns: result.compPatterns,
+    colorPatterns: result.colorPatterns,
     visOverlay,
     annotation: patterns,
     autoDetectedMode: activeMode
   };
 }
 
-// ═══════════════════════════════════════════
-// 4. 辅助功能 (保持原结构)
-// ═══════════════════════════════════════════
+function buildVisOverlayFromPatterns(patterns, freqs) {
+  const matchPatterns = [];   // type=match: leaderTone/leaderBreak/visStart/visStop/sync/gap
+  const visPatterns = [];     // type=vis: visBit_0/visBit_1
+  const overlay = { matchPatterns, visPatterns };
 
-function getCompositionInfo(mode, syncMs) {
-  const { format: fmt, porchMs = 0, gapMs = 0, compMs } = mode;
+  for (const p of patterns) {
+    const t0 = freqs[p.startIdx]?.time;
+    const t1 = freqs[p.endIdx - 1]?.time;
+    if (t0 == null || t1 == null) continue;
 
-  if (fmt === 'YCrCb-420' || fmt === 'YCrCb-422') {
-    const isRobot = !!mode.robotYC;
-    const labels = compMs.map((_, i) => i === 0 ? 'Y' : (isRobot ? 'C' : (i === 1 ? 'Cr' : 'Cb')));
-    return {
-      compOrder: labels,
-      compMs: [...compMs],
-      compGapMs: labels.map((_, i) => i === (isRobot ? 0 : labels.length - 1) ? 0 : gapMs),
-      prepadMs: syncMs + porchMs
-    };
-  }
-
-  const FORMATS = {
-    'BW': { order: ['Y'], gapFn: () => 0, prepad: () => syncMs + porchMs },
-    'RGB': { order: (m) => (m.order || 'RGB').split(''), gapFn: () => gapMs, prepad: () => syncMs + porchMs },
-    'RGB-scottie': { order: ['G', 'B', 'R'], gapFn: (i) => i === 1 ? syncMs + gapMs : i === 0 ? gapMs : 0, prepad: () => gapMs },
-    'RGB-sc1': { order: (m) => (m.order || 'GBR').split(''), gapFn: () => 0, prepad: () => syncMs },
-    'YCrCb-PD': { order: ['Y1', 'Cr', 'Cb', 'Y2'], gapFn: () => 0, prepad: () => syncMs }
-  };
-
-  const spec = FORMATS[fmt] || { order: ['Y'], gapFn: () => 0, prepad: () => syncMs + porchMs };
-  const order = typeof spec.order === 'function' ? spec.order(mode) : spec.order;
-
-  return {
-    compOrder: order,
-    compMs: order.map((_, i) => compMs[i] || compMs[0]),
-    compGapMs: order.map((_, i) => spec.gapFn(i)),
-    prepadMs: spec.prepad()
-  };
-}
-
-function resolveCompBuffer(compLabel, rowIdx) {
-  const MAP = {
-    'R': { target: 'Y', overlayLabel: 'R' },
-    'G': { target: 'Cr', overlayLabel: 'G' },
-    'B': { target: 'Cb', overlayLabel: 'B' },
-    'Y': { target: 'Y', overlayLabel: 'Y' },
-    'Y1': { target: 'Y', overlayLabel: 'Y1' },
-    'Y2': { target: 'Y', overlayLabel: 'Y2' },
-    'Cr': { target: 'Cr', overlayLabel: 'Cr' },
-    'Cb': { target: 'Cb', overlayLabel: 'Cb' },
-    'C': { target: rowIdx % 2 === 0 ? 'Cr' : 'Cb', overlayLabel: rowIdx % 2 === 0 ? 'Cr' : 'Cb' }
-  };
-  return MAP[compLabel] || { target: 'Y', overlayLabel: compLabel };
-}
-
-function writeRowPixels(pixels, cols, rowIdx, rowBufY, rowBufCr, rowBufCb, format, ycrcb2rgb) {
-  const isBW = format === 'BW';
-  const isRGB = format === 'RGB' || format === 'RGB-scottie' || format === 'RGB-sc1';
-  const isYC = format === 'YCrCb-420' || format === 'YCrCb-422' || format === 'YCrCb-PD';
-
-  for (let x = 0; x < cols; x++) {
-    const idx = (rowIdx * cols + x) * 4;
-    if (isBW) {
-      pixels[idx] = pixels[idx + 1] = pixels[idx + 2] = rowBufY ? rowBufY[x] : 0;
-    } else if (isRGB) {
-      pixels[idx] = rowBufY ? rowBufY[x] : 0;
-      pixels[idx + 1] = rowBufCr ? rowBufCr[x] : 0;
-      pixels[idx + 2] = rowBufCb ? rowBufCb[x] : 0;
-    } else if (isYC) {
-      const [r, g, b] = ycrcb2rgb(rowBufY ? rowBufY[x] : 0, rowBufCr ? rowBufCr[x] : 128, rowBufCb ? rowBufCb[x] : 128);
-      pixels[idx] = r; pixels[idx + 1] = g; pixels[idx + 2] = b;
-    } else {
-      pixels[idx] = pixels[idx + 1] = pixels[idx + 2] = rowBufY ? rowBufY[x] : 0;
+    if (p.type === 'leaderTone') {
+      matchPatterns.push({ t0, t1, name: 'leaderTone', style: patternDefs.leaderTone.displayStyle, freqInfo: { freq: patternDefs.leaderTone.freq } });
+    } else if (p.type === 'leaderBreak') {
+      matchPatterns.push({ t0, t1, name: 'leaderBreak', style: patternDefs.leaderBreak.displayStyle, freqInfo: { freq: patternDefs.leaderBreak.freq } });
+    } else if (p.type === 'visStart') {
+      matchPatterns.push({ t0, t1, name: 'visStart', style: patternDefs.visStart.displayStyle, freqInfo: { freq: patternDefs.visStart.freq } });
+    } else if (p.type === 'visStop') {
+      matchPatterns.push({ t0, t1, name: 'visStop', style: patternDefs.visStop.displayStyle, freqInfo: { freq: patternDefs.visStop.freq } });
+    } else if (p.type === 'visBit_0' || p.type === 'visBit_1') {
+      visPatterns.push({
+        t0, t1, name: p.type, freq: p.freq, bitIdx: p.bitIdx,
+        style: p.type === 'visBit_1' ? patternDefs.visBit_1.displayStyle : patternDefs.visBit_0.displayStyle,
+        freqInfo: { freq: p.type === 'visBit_1' ? patternDefs.visBit_1.freq : patternDefs.visBit_0.freq }
+      });
+    } else if (p.type === 'sync' || p.type === 'gap') {
+      // 使用 freqsToPatterns 中存储的目标 freqInfo（理想频率范围），而非实际测量频率
+      const fi = p.freqInfo || {};
+      matchPatterns.push({ t0, t1, name: p.type, style: patternDefs.sync.displayStyle, freqInfo: fi });
     }
-    pixels[idx + 3] = 255;
   }
+
+  return overlay;
 }
