@@ -38,13 +38,15 @@ body {
 }
 
 /* overlay canvas 叠在频率 canvas 上面 */
-.freq-seg-wrapper canvas + canvas {
+.freq-seg-wrapper canvas+canvas {
   position: absolute;
   top: 0;
   left: 0;
 }
 
 #imageCanvas {
+  max-width: 100%;
+  max-height: 30rem;
   border: 1px solid #ccc;
   border-radius: 0.5rem;
   image-rendering: pixelated;

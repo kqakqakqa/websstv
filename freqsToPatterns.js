@@ -1,480 +1,760 @@
 /**
  * ═══════════════════════════════════════════════════════════════════════════════
- * 第一层：freqs → patterns（纯序列识别 —— 两层状态机架构的第一层）
+ * 第一层：freqs → patterns
+ * （SSTV 时序识别层 / sequence interpreter）
  * ═══════════════════════════════════════════════════════════════════════════════
  *
- * 【整体思路】
- *   输入：audioToFreqs() 产出的频率点数组 `freqs[]`，每个元素 {idx, freq, time}
- *         time 单位为毫秒，freq 单位为 Hz
- *   输出：{ patterns: [{startIdx, endIdx, type, color?, ...}] }
+ * 【整体职责】
  *
- *   两个阶段：
- *     SEARCH —— 搜索 SSTV 信号头（leader tone + VIS 码）
- *     DECODE —— 按 mode.sequence 逐段解析图像数据
+ *   输入：
+ *     audioToFreqs() 产生的频率点数组：
  *
- * ═══════════════════════════════════════════════════════════════════════════════
- * 【核心规则 —— 排列组合表】
- * ═══════════════════════════════════════════════════════════════════════════════
+ *       freqs[] = {
+ *         idx,      // 原始采样索引
+ *         freq,     // Hz
+ *         time      // ms
+ *       }
  *
- *   seq 来源只有两种：leaderVis 表 或 pattern 表（mode.sequence）
- *   step 类型有三种：color、sync、match（另加 leaderVis 特有的 visBit）
+ *   输出：
  *
- *   ┌──────┬──────┬───────┬────────────────────────────────────────────┐
- *   │ seq  │ 匹配 │ step  │ 处理                                       │
- *   ├──────┼──────┼───────┼────────────────────────────────────────────┤
- *   │leader│ 成功 │ match │ 写 leaderTone/Break/visStart/visStop       │
- *   │Vis   │      │       │ 指针前进到匹配末尾，stateStep++             │
- *   ├──────┼──────┼───────┼────────────────────────────────────────────┤
- *   │leader│ 失败 │ match │ stateStep===0: 写 color(dur)，指针前进dur  │
- *   │Vis   │      │       │ stateStep>0:  回退 stateStep=0,i++         │
- *   ├──────┼──────┼───────┼────────────────────────────────────────────┤
- *   │leader│ 成功 │visBit │ 写 visBit_0/visBit_1，指针前进，step++     │
- *   │Vis   │      │       │ visBitCount++                              │
- *   ├──────┼──────┼───────┼────────────────────────────────────────────┤
- *   │leader│ 失败 │visBit │ 回退 stateStep=0，visBitCount=0，i++        │
- *   │Vis   │      │       │                                            │
- *   ├──────┼──────┼───────┼────────────────────────────────────────────┤
- *   │pattrn│ 成功 │ color │ 写 color(duration)，指针前进，下一个 step   │
- *   ├──────┼──────┼───────┼────────────────────────────────────────────┤
- *   │pattrn│ 失败 │ color │ (不可能——color 不匹配，直接截取)            │
- *   ├──────┼──────┼───────┼────────────────────────────────────────────┤
- *   │pattrn│ 成功 │ sync  │ matchPattern 在当前指针位置找到了目标频率      │
- *   │      │      │       │ → 写入 type='sync'，起止为匹配到的              │
- *   │      │      │       │   实际采样点范围                                 │
- *   │      │      │       │ → 指针跳到匹配末尾                               │
- *   │      │      │       │ → 取 config 序列中下一个 pattern 继续匹配         │
- *   ├──────┼──────┼───────┼────────────────────────────────────────────┤
- *   │pattrn│ 失败 │ sync  │ matchPattern 在当前指针位置没找到目标频率      │
- *   │      │      │       │ → 写入 type='sync'，起止为从当前                │
- *   │      │      │       │   指针往后的整个 duration 时间宽度对应的采样点     │
- *   │      │      │       │ → 指针前进整个 duration                          │
- *   │      │      │       │ → 取 config 序列中下一个 pattern 继续匹配         │
- *   ├──────┼──────┼───────┼────────────────────────────────────────────┤
- *   │pattrn│ 成功 │ match │ 同 sync 成功，匹配到则写 matchType              │
- *   ├──────┼──────┼───────┼────────────────────────────────────────────┤
- *   │pattrn│ 失败 │ match │ matchPattern 没找到 → 写 type='color'(半dur)  │
- *   │      │      │       │ → 指针前进 ½duration                         │
- *   │      │      │       │ → 再匹配一次当前match；成功则写matchType       │
- *   │      │      │       │ → 仍失败则写 color(半dur)，指针前进½duration   │
- *   │      │      │       │ → 取下一个 pattern 继续匹配                   │
- *   └──────┴──────┴───────┴────────────────────────────────────────────┘
+ *     {
+ *       patterns: [
+ *         {
+ *           startIdx,
+ *           endIdx,
+ *           type,
+ *           color?,
+ *           bitIdx?,
+ *           freq?,
+ *           freqInfo?
+ *         }
+ *       ]
+ *     }
  *
- *   不论匹配成功还是失败，都写 pattern 并进入下一个 step。
- *   除非 freqs 全部消费完，否则状态机不会停止。
+ *   本层不负责：
+ *
+ *     - 图像解码
+ *     - RGB/YCrCb 转换
+ *     - 像素生成
+ *     - 行同步校正
+ *
+ *   本层只负责：
+ *
+ *     “把频率时间序列切分成 pattern 序列”
  *
  * ═══════════════════════════════════════════════════════════════════════════════
- * 【使用的参数与常量】
+ * 【整体架构】
  * ═══════════════════════════════════════════════════════════════════════════════
  *
- *   从 sstvModes.config.js 引入：
- *     sequence_leaderVis — 信号头固定序列
- *     patternDefs         — pattern 模板，含 freq/duration
+ *   本文件本质上是一个：
  *
- *   从 matchPattern.js 引入：
- *     matchPattern(freqs, pattern, pointerIndex) → [{start, end}]
+ *     sequence interpreter（序列解释器）
  *
- *   关键频率：
- *     leaderTone: 1900Hz/300ms    导频音
- *     leaderBreak: 1200Hz/10ms    导频中断
- *     visStart/visStop: 1200Hz/30ms  VIS 起止标记
- *     visBit_0: 1300Hz/30ms       VIS 数据位 0
- *     visBit_1: 1100Hz/30ms       VIS 数据位 1
+ *   sequence 来源只有两种：
+ *
+ *     1. sequence_leaderVis
+ *        SSTV 信号头（leader + VIS）
+ *
+ *     2. mode.sequence
+ *        某个 SSTV mode 的图像扫描序列
+ *
+ *   两者都由统一的：
+ *
+ *     execSequence()
+ *
+ *   执行。
+ *
+ * ═══════════════════════════════════════════════════════════════════════════════
+ * 【执行阶段】
+ * ═══════════════════════════════════════════════════════════════════════════════
+ *
+ *   阶段1：SEARCH
+ *
+ *     在整个 freqs 中滑动搜索：
+ *
+ *       sequence_leaderVis
+ *
+ *     直到找到合法 SSTV 信号头。
+ *
+ *     SEARCH 失败：
+ *
+ *       当前区域视为普通 color 区域，
+ *       指针按 duration 向前推进。
+ *
+ *   阶段2：DECODE
+ *
+ *     从 leaderVis 结束位置开始，
+ *     执行：
+ *
+ *       mode.sequence
+ *
+ *     将图像扫描过程切分为：
+ *
+ *       sync / color / match
+ *
+ *     等 pattern。
+ *
+ * ═══════════════════════════════════════════════════════════════════════════════
+ * 【step 类型】
+ * ═══════════════════════════════════════════════════════════════════════════════
+ *
+ *   sequence 中允许的 step：
+ *
+ *   ┌──────────┬──────────────────────────────────────────┐
+ *   │ type     │ 含义                                     │
+ *   ├──────────┼──────────────────────────────────────────┤
+ *   │ match    │ 尝试匹配指定频率 pattern                 │
+ *   │ sync     │ 同 match，但失败 fallback 不同           │
+ *   │ color    │ 直接截取 duration 时间范围               │
+ *   │ visBit   │ 匹配 VIS bit（1100Hz/1300Hz）            │
+ *   │ loop     │ 循环执行子 sequence                      │
+ *   └──────────┴──────────────────────────────────────────┘
+ *
+ * ═══════════════════════════════════════════════════════════════════════════════
+ * 【match/sync 的区别】
+ * ═══════════════════════════════════════════════════════════════════════════════
+ *
+ *   两者都会：
+ *
+ *     调用 matchPattern()
+ *
+ *   真正区别只在：
+ *
+ *     “匹配失败后的 fallback 策略”
+ *
+ *   ┌────────┬────────────────────────────────────────────┐
+ *   │ type   │ fallback                                   │
+ *   ├────────┼────────────────────────────────────────────┤
+ *   │ sync   │ 整段 duration 视为 sync                    │
+ *   │ match  │ 先写半段 color，再重试一次 match           │
+ *   └────────┴────────────────────────────────────────────┘
+ *
+ * ═══════════════════════════════════════════════════════════════════════════════
+ * 【match 的行为】
+ * ═══════════════════════════════════════════════════════════════════════════════
+ *
+ *   match 成功：
+ *
+ *     matchPattern 找到目标频率：
+ *
+ *       → 写入 matchType
+ *       → 指针跳到匹配末尾
+ *
+ *   match 失败：
+ *
+ *       → 写入半段 color
+ *       → 前进 ½duration
+ *       → 再匹配一次当前 match
+ *
+ *         成功：
+ *           写入 matchType
+ *
+ *         失败：
+ *           再写半段 color
+ *
+ * ═══════════════════════════════════════════════════════════════════════════════
+ * 【sync 的行为】
+ * ═══════════════════════════════════════════════════════════════════════════════
+ *
+ *   sync 成功：
+ *
+ *       → 写入匹配到的 sync
+ *       → 指针跳到匹配末尾
+ *
+ *   sync 失败：
+ *
+ *       → 整段 duration 直接视为 sync
+ *       → 指针前进整个 duration
+ *
+ * ═══════════════════════════════════════════════════════════════════════════════
+ * 【VIS bit】
+ * ═══════════════════════════════════════════════════════════════════════════════
+ *
+ *   visBit 会同时检测：
+ *
+ *     visBit_0 → 1300Hz
+ *     visBit_1 → 1100Hz
+ *
+ *   若两者都匹配：
+ *
+ *     取 start 更靠前者。
+ *
+ *   输出：
+ *
+ *     visBit_0 / visBit_1
+ *
+ * ═══════════════════════════════════════════════════════════════════════════════
+ * 【matchPattern 调用方式】
+ * ═══════════════════════════════════════════════════════════════════════════════
+ *
+ *   matchPattern API：
+ *
+ *     matchPattern(
+ *       freqsSlice,
+ *       pattern,
+ *       pointerIndex
+ *     )
+ *
+ *   本文件不会直接在全局 freqs 上匹配，
+ *   而是：
+ *
+ *     matchInWindow()
+ *
+ *   在局部时间窗口内切片调用：
+ *
+ *     [t0 - dur, t0 + 2×dur]
+ *
+ *   这样可以：
+ *
+ *     - 容忍微小时间偏移
+ *     - 避免前后 pattern 轻微重叠导致漏检
+ *     - 限制搜索范围
  *
  * ═══════════════════════════════════════════════════════════════════════════════
  * 【辅助函数】
  * ═══════════════════════════════════════════════════════════════════════════════
  *
- *   matchInWindow(i0, rule): 在 [t0-dur, t0+2*dur] 窗口内调用 matchPattern
- *   matchOrFallback(ci, step): match/sync 的统一处理——成功写 pattern 并返回匹配末尾，
- *                              失败写 pattern(半dur) 并返回半dur末尾
- *   execSequence(seq, startI, ctx): 执行一个 sequence 数组，返回 [newI, ok]
+ *   advanceByTime(ci, ms)
+ *
+ *     从当前 index 按时间推进。
+ *
+ *   emitPattern(obj)
+ *
+ *     写入 pattern。
+ *
+ *   matchInWindow(i0, pattern)
+ *
+ *     在局部时间窗口调用 matchPattern。
+ *
+ *   detectVisBit(ci, ctx)
+ *
+ *     匹配 VIS bit。
+ *
+ *   matchOrFallback(ci, step)
+ *
+ *     执行 match/sync。
+ *
+ *   execSequence(seq, startI, ctx)
+ *
+ *     sequence 解释器。
  *
  * ═══════════════════════════════════════════════════════════════════════════════
- * 【阶段1: SEARCH】
+ * 【SEARCH 阶段】
  * ═══════════════════════════════════════════════════════════════════════════════
  *
- *   逐 step 匹配 sequence_leaderVis，stateStep 指向当前 step。
- *   序列完成（stateStep 走完且 visBitCount>=7）→ 切换到 DECODE。
+ *   SEARCH 会不断尝试：
+ *
+ *     execSequence(sequence_leaderVis)
+ *
+ *   成功：
+ *
+ *     → 进入 DECODE
+ *
+ *   失败：
+ *
+ *     → 回滚失败过程中产生的 pattern
+ *     → 当前区域视为普通 color
+ *     → 向前推进
+ *     → 继续搜索
  *
  * ═══════════════════════════════════════════════════════════════════════════════
- * 【阶段2: DECODE】
+ * 【DECODE 阶段】
  * ═══════════════════════════════════════════════════════════════════════════════
  *
- *   逐顶层 step 执行 mode.sequence。ci 为当前指针。
- *   match/sync/color 都写 pattern 并进入下一个 step（参考排列组合表）。
- *   loop step：循环执行子序列，直到数据耗尽或 maxLoops。
+ *   DECODE 直接执行：
+ *
+ *     execSequence(mode.sequence)
+ *
+ *   sequence 会持续消费 freqs，
+ *   直到：
+ *
+ *     - sequence 结束
+ *     - freqs 耗尽
+ *     - loop 无法继续推进
  *
  * ═══════════════════════════════════════════════════════════════════════════════
  * 【后处理】
  * ═══════════════════════════════════════════════════════════════════════════════
  *
- *   合并同类型连续 pattern（相邻且 type+color 相同 → 合并 endIdx）
- *   visBit 不参与合并
+ *   相邻且：
  *
- *   { patterns: [{startIdx, endIdx, type, color?, bitIdx?, freq?}, ...] }
+ *     type 相同
+ *     color 相同
+ *
+ *   的 pattern 会被合并。
+ *
+ *   visBit 不参与合并。
+ *
+ * ═══════════════════════════════════════════════════════════════════════════════
+ * 【关键频率】
+ * ═══════════════════════════════════════════════════════════════════════════════
+ *
+ *   leaderTone      1900Hz / 300ms
+ *   leaderBreak     1200Hz / 10ms
+ *   visStart/Stop   1200Hz / 30ms
+ *   visBit_0        1300Hz / 30ms
+ *   visBit_1        1100Hz / 30ms
+ *
+ * ═══════════════════════════════════════════════════════════════════════════════
  */
 import { sequence_leaderVis, patterns as patternDefs } from './sstvModes.config.js';
 import { matchPattern } from './matchPattern.js';
 
-const MAX_SEQ_MS = 1200;
+const MATCH_TOLERANCE = 10;
 
 export function freqsToPatterns(freqs, mode) {
   const patterns = [];
 
-  let i = 0;
+  // =========================================================
+  // 工具
+  // =========================================================
 
-  // 在视野窗口内调用 matchPattern，窗口包含前面 1×duration + 后面 2×duration
-  // 返回结果中的索引已转为相对 i0 的偏移（兼容旧调用方）
-  function matchInWindow(i0, matchRule) {
-    const dur = matchRule?.duration || 100;
-    const t0 = freqs[i0].time;
-    // 窗口起始：向前扩展 1×duration，防止因前一次匹配偏后而丢失后续 pattern 的前部
-    const tWindowStart = Math.max(freqs[0].time, t0 - dur);
-    let wStart = i0;
-    while (wStart > 0 && freqs[wStart - 1].time >= tWindowStart) wStart--;
-    // 窗口结束：向后扩展 2×duration
-    const tWindowEnd = t0 + dur * 2;
-    let wEnd = i0;
-    while (wEnd < freqs.length && freqs[wEnd].time < tWindowEnd) wEnd++;
-    if (wEnd <= wStart) return [];
-    // pointerIndexInSlice: i0 在切片中的位置，matchPattern 从这里开始搜索 initial
-    const pointerIndexInSlice = i0 - wStart;
-    const results = matchPattern(freqs.slice(wStart, wEnd), matchRule, pointerIndexInSlice);
-    // 将结果索引从相对切片起点转为相对 i0，并裁剪掉 i0 之前的部分（与上一个 pattern 重合的区域）
-    return results.map(r => {
-      const startRel = r.start - pointerIndexInSlice; // 可能为负（匹配到了 i0 之前）
-      const endRel = r.end - pointerIndexInSlice;
-      // 裁剪：舍弃上一个 pattern 结束之前的数据
-      const clippedStart = Math.max(0, startRel);
-      if (clippedStart >= endRel) return null; // 裁剪后为空
-      return { start: clippedStart, end: endRel };
-    }).filter(Boolean);
+  function emitPattern(obj) {
+    patterns.push(obj);
   }
 
-  // ══════════════════════════════════════════════════════
-  // match/sync step 的统一处理
-  // sync：成功写 sync（匹配到的实际长度），失败写 sync（整个dur）
-  // match：成功写 matchType（匹配到的实际长度），失败写 color（半dur）
-  //        然后重试一次当前match；重试成功写 matchType，重试失败写 color（半dur）
-  // ══════════════════════════════════════════════════════
+  function advanceByTime(ci, ms) {
+    if (ci >= freqs.length) return freqs.length;
+
+    const tEnd = freqs[ci].time + ms;
+
+    let endIdx = ci;
+
+    while (
+      endIdx < freqs.length &&
+      freqs[endIdx].time < tEnd
+    ) {
+      endIdx++;
+    }
+
+    if (endIdx <= ci) {
+      endIdx = Math.min(ci + 1, freqs.length);
+    }
+
+    return endIdx;
+  }
+
+  // =========================================================
+  // matchPattern window 包装
+  // 不改 matchPattern API
+  // =========================================================
+
+  function matchInWindow(i0, pattern) {
+    const dur = pattern?.duration || 100;
+
+    const t0 = freqs[i0].time;
+
+    const tWindowStart = Math.max(
+      freqs[0].time,
+      t0 - dur
+    );
+
+    const tWindowEnd = t0 + dur * 2;
+
+    let wStart = i0;
+    while (
+      wStart > 0 &&
+      freqs[wStart - 1].time >= tWindowStart
+    ) {
+      wStart--;
+    }
+
+    let wEnd = i0;
+    while (
+      wEnd < freqs.length &&
+      freqs[wEnd].time < tWindowEnd
+    ) {
+      wEnd++;
+    }
+
+    if (wEnd <= wStart) return [];
+
+    const slice = freqs.slice(wStart, wEnd);
+
+    const pointer = i0 - wStart;
+
+    const results = matchPattern(
+      slice,
+      pattern,
+      pointer
+    );
+
+    return results
+      .map(r => {
+        // Math.max(i0, ...) 不是冗余代码。
+        // matchPattern 在窗口内贪心搜索时可能向左漂移，找到的匹配起点
+        // 可能早于当前指针 i0。若不 clamp，后续 pattern 的 startIdx
+        // 会回退到上一个 pattern 的范围内，造成图块重叠。
+        const startIdx = Math.max(
+          i0,
+          wStart + r.start
+        );
+
+        const endIdx = wStart + r.end;
+
+        if (startIdx >= endIdx) {
+          return null;
+        }
+
+        return {
+          startIdx,
+          endIdx,
+        };
+      })
+      .filter(Boolean);
+  }
+
+  // =========================================================
+  // visBit
+  // =========================================================
+
+  function detectVisBit(ci, ctx) {
+    const m0 = matchInWindow(ci, patternDefs.visBit_0);
+    const m1 = matchInWindow(ci, patternDefs.visBit_1);
+
+    const has0 =
+      m0.length &&
+      m0[0].startIdx - ci <= MATCH_TOLERANCE;
+
+    const has1 =
+      m1.length &&
+      m1[0].startIdx - ci <= MATCH_TOLERANCE;
+
+    if (!has0 && !has1) {
+      return null;
+    }
+
+    let selected;
+    let type;
+    let freq;
+
+    if (has0 && has1) {
+      if (m0[0].startIdx <= m1[0].startIdx) {
+        selected = m0[0];
+        type = 'visBit_0';
+        freq = patternDefs.visBit_0.freq;
+      } else {
+        selected = m1[0];
+        type = 'visBit_1';
+        freq = patternDefs.visBit_1.freq;
+      }
+    } else if (has0) {
+      selected = m0[0];
+      type = 'visBit_0';
+      freq = patternDefs.visBit_0.freq;
+    } else {
+      selected = m1[0];
+      type = 'visBit_1';
+      freq = patternDefs.visBit_1.freq;
+    }
+
+    emitPattern({
+      startIdx: selected.startIdx,
+      endIdx: selected.endIdx,
+      type,
+      bitIdx: ctx.visBitIdx++,
+      freq,
+    });
+
+    return selected.endIdx;
+  }
+
+  // =========================================================
+  // match/sync
+  // =========================================================
+
   function matchOrFallback(ci, step) {
     const dur = step.pattern?.duration || 100;
-    const halfDurMs = dur / 2;
-
-    if (ci >= freqs.length) return ci;
 
     const matches = matchInWindow(ci, step.pattern);
-    const matched = matches.length > 0 && matches[0].start <= 10;
-    const matchType = step._label || 'sync';
-    const freqInfo = step.pattern ? { freq: step.pattern.freq, freqThreshold: step.pattern.freqThreshold } : null;
+
+    const matched =
+      matches.length &&
+      matches[0].startIdx - ci <= MATCH_TOLERANCE;
+
+    const matchType =
+      step.label || step.type;
+
+    const freqInfo = step.pattern
+      ? {
+        freq: step.pattern.freq,
+        freqThreshold: step.pattern.freqThreshold,
+      }
+      : null;
+
+    // =====================================================
+    // 成功
+    // =====================================================
 
     if (matched) {
       const m = matches[0];
-      const absStart = ci + m.start;
-      const absEnd = ci + m.end;
-      patterns.push({ startIdx: absStart, endIdx: absEnd, type: matchType, freqInfo });
-      return absEnd;
-    } else {
-      // 匹配失败
-      const t0 = freqs[ci]?.time || 0;
-      if (step.type === 'sync') {
-        // sync 失败 → 写整个 duration 的 sync
-        const tFullEnd = t0 + dur;
-        let fullEndIdx = ci;
-        while (fullEndIdx < freqs.length && freqs[fullEndIdx].time < tFullEnd) fullEndIdx++;
-        if (fullEndIdx <= ci) fullEndIdx = Math.min(ci + 1, freqs.length);
-        patterns.push({ startIdx: ci, endIdx: fullEndIdx, type: matchType, freqInfo });
-        return fullEndIdx;
-      } else {
-        // match 失败 → 写半dur color，前进半dur，再匹配一次
-        const tHalfEnd = t0 + halfDurMs;
-        let halfEndIdx = ci;
-        while (halfEndIdx < freqs.length && freqs[halfEndIdx].time < tHalfEnd) halfEndIdx++;
-        if (halfEndIdx <= ci) halfEndIdx = Math.min(ci + 1, freqs.length);
-        patterns.push({ startIdx: ci, endIdx: halfEndIdx, type: 'color', freqInfo });
 
-        // 重试：在半dur末尾再匹配一次当前 match
-        const retryCi = halfEndIdx;
-        if (retryCi >= freqs.length) return retryCi;
-        const retryMatches = matchInWindow(retryCi, step.pattern);
-        const retryMatched = retryMatches.length > 0 && retryMatches[0].start <= 10;
-        if (retryMatched) {
-          const m = retryMatches[0];
-          const absStart = retryCi + m.start;
-          const absEnd = retryCi + m.end;
-          patterns.push({ startIdx: absStart, endIdx: absEnd, type: matchType, freqInfo });
-          return absEnd;
-        } else {
-          // 重试也失败 → 再写半dur color
-          const t1 = freqs[retryCi]?.time || 0;
-          const tHalfEnd2 = t1 + halfDurMs;
-          let halfEndIdx2 = retryCi;
-          while (halfEndIdx2 < freqs.length && freqs[halfEndIdx2].time < tHalfEnd2) halfEndIdx2++;
-          if (halfEndIdx2 <= retryCi) halfEndIdx2 = Math.min(retryCi + 1, freqs.length);
-          patterns.push({ startIdx: retryCi, endIdx: halfEndIdx2, type: 'color', freqInfo });
-          return halfEndIdx2;
-        }
-      }
+      emitPattern({
+        startIdx: m.startIdx,
+        endIdx: m.endIdx,
+        type: matchType,
+        freqInfo,
+      });
+
+      return m.endIdx;
     }
+
+    // =====================================================
+    // sync fallback
+    // =====================================================
+
+    if (step.type === 'sync') {
+      const endIdx = advanceByTime(ci, dur);
+
+      emitPattern({
+        startIdx: ci,
+        endIdx,
+        type: matchType,
+        freqInfo,
+      });
+
+      return endIdx;
+    }
+
+    // =====================================================
+    // match fallback
+    // =====================================================
+
+    const half = dur / 2;
+
+    const halfEnd = advanceByTime(ci, half);
+
+    emitPattern({
+      startIdx: ci,
+      endIdx: halfEnd,
+      type: 'color',
+      freqInfo,
+    });
+
+    const retry = matchInWindow(
+      halfEnd,
+      step.pattern
+    );
+
+    const retryMatched =
+      retry.length &&
+      retry[0].startIdx - halfEnd <= MATCH_TOLERANCE;
+
+    if (retryMatched) {
+      const m = retry[0];
+
+      emitPattern({
+        startIdx: m.startIdx,
+        endIdx: m.endIdx,
+        type: matchType,
+        freqInfo,
+      });
+
+      return m.endIdx;
+    }
+
+    const halfEnd2 = advanceByTime(
+      halfEnd,
+      half
+    );
+
+    emitPattern({
+      startIdx: halfEnd,
+      endIdx: halfEnd2,
+      type: 'color',
+      freqInfo,
+    });
+
+    return halfEnd2;
   }
 
-  // ══════════════════════════════════════════════════════
-  // 通用：执行一个 sequence 数组
-  // 返回 [newI, ok]，ok=false 表示数据耗尽
-  // ══════════════════════════════════════════════════════
+  // =========================================================
+  // sequence 执行器
+  // =========================================================
+
   function execSequence(seq, startI, ctx) {
     let ci = startI;
-    for (let si = 0; si < seq.length; si++) {
-      const step = seq[si];
 
-      if (step.type === 'match' || step.type === 'sync') {
-        if (ci >= freqs.length) {
-          console.log(`    execSeq break: ci>=freqs.length at si=${si}/${seq.length}`);
+    for (const step of seq) {
+      if (ci >= freqs.length) {
+        return [ci, false];
+      }
+
+      if (
+        step.type === 'match' ||
+        step.type === 'sync'
+      ) {
+        ci = matchOrFallback(ci, step);
+        continue;
+      }
+
+      // =====================================================
+      // visBit
+      // =====================================================
+
+      if (step.type === 'visBit') {
+        const newI = detectVisBit(ci, ctx);
+
+        if (newI == null) {
           return [ci, false];
         }
-        ci = matchOrFallback(ci, step);
-      } else if (step.type === 'visBit') {
-        const bitN = ctx.visBitIdx;
-        console.log(`visBit[${bitN}] 开始匹配 ci=${ci} time=${freqs[ci]?.time?.toFixed(1)}`);
-        const m0 = matchInWindow(ci, patternDefs.visBit_0);
-        const m1 = matchInWindow(ci, patternDefs.visBit_1);
-        const has0 = m0.length > 0 && m0[0].start <= 10;
-        const has1 = m1.length > 0 && m1[0].start <= 10;
-        if (!has0 && !has1) return [ci, false];
-        let visBitType, absStart, absEnd, bitFreq;
-        if (has0 && has1) {
-          if (m0[0].start <= m1[0].start) {
-            visBitType = 'visBit_0'; absStart = ci + m0[0].start; absEnd = ci + m0[0].end; bitFreq = patternDefs.visBit_0.freq;
-          } else {
-            visBitType = 'visBit_1'; absStart = ci + m1[0].start; absEnd = ci + m1[0].end; bitFreq = patternDefs.visBit_1.freq;
-          }
-        } else if (has0) {
-          visBitType = 'visBit_0'; absStart = ci + m0[0].start; absEnd = ci + m0[0].end; bitFreq = patternDefs.visBit_0.freq;
-        } else {
-          visBitType = 'visBit_1'; absStart = ci + m1[0].start; absEnd = ci + m1[0].end; bitFreq = patternDefs.visBit_1.freq;
-        }
-        patterns.push({ startIdx: absStart, endIdx: absEnd, type: visBitType, bitIdx: bitN, freq: bitFreq });
-        ctx.visBitIdx++;
-        ci = absEnd;
-      } else if (step.type === 'color') {
-        const dur = step.duration;
-        const cStart = freqs[ci]?.time || 0;
-        const cEnd = cStart + dur;
-        let cEndIdx = ci;
-        while (cEndIdx < freqs.length && freqs[cEndIdx].time < cEnd) cEndIdx++;
-        if (cEndIdx <= ci) {
-          if (ci < freqs.length) {
-            patterns.push({ startIdx: ci, endIdx: freqs.length, type: 'color', color: step.color });
-            ci = freqs.length;
-          }
-          continue;
-        }
-        patterns.push({ startIdx: ci, endIdx: cEndIdx, type: 'color', color: step.color });
-        ci = cEndIdx;
-      } else if (step.type === 'loop') {
-        const maxLoops = step.maxLoops || 9999;
+
+        ci = newI;
+
+        continue;
+      }
+
+      // =====================================================
+      // color
+      // =====================================================
+
+      if (step.type === 'color') {
+        const endIdx = advanceByTime(
+          ci,
+          step.duration
+        );
+
+        emitPattern({
+          startIdx: ci,
+          endIdx,
+          type: 'color',
+          color: step.color,
+        });
+
+        ci = endIdx;
+
+        continue;
+      }
+
+      // =====================================================
+      // loop
+      // =====================================================
+
+      if (step.type === 'loop') {
+        const maxLoops =
+          step.maxLoops || 999999;
+
         let loopCount = 0;
-        while (loopCount < maxLoops && ci < freqs.length) {
-          const [newI, ok] = execSequence(step.sequence, ci, ctx);
-          if (!ok || newI <= ci) break;
+
+        while (
+          loopCount < maxLoops &&
+          ci < freqs.length
+        ) {
+          const [newI, ok] = execSequence(
+            step.sequence,
+            ci,
+            ctx
+          );
+
+          if (!ok || newI <= ci) {
+            break;
+          }
+
           ci = newI;
+
           loopCount++;
         }
       }
     }
+
     return [ci, true];
   }
 
-  // ══════════════════════════════════════════════════════
-  // 阶段1: SEARCH — 状态机逐 step 匹配 sequence_leaderVis
-  // ══════════════════════════════════════════════════════
-  let state = 'SEARCH';
-  let stateStep = 0;        // 当前在 sequence_leaderVis 中的位置
-  let visStartT = 0;
-  let visBitIdx = 0;
-  let visBitCount = 0;      // 已匹配的 visBit 数量
+  // =========================================================
+  // SEARCH
+  // =========================================================
 
-  while (i < freqs.length && state === 'SEARCH') {
-    if (i >= freqs.length) break;
+  let i = 0;
 
-    const step = sequence_leaderVis[stateStep];
-    if (!step) {
-      console.log(`⛔ SEARCH break: stateStep=${stateStep} >= seqLen=${sequence_leaderVis.length}, i=${i}/${freqs.length}`);
+  let decodeStart = -1;
+
+  while (i < freqs.length) {
+    const ctx = {
+      visBitIdx: 0,
+    };
+
+    const beforePatternCount =
+      patterns.length;
+
+    const [newI, ok] = execSequence(
+      sequence_leaderVis,
+      i,
+      ctx
+    );
+
+    if (ok) {
+      decodeStart = newI;
       break;
     }
 
-    if (step.type === 'match') {
-      const matches = matchInWindow(i, step.pattern);
-      if (matches.length === 0 || matches[0].start > 10) {
-        // 匹配失败：如果 stateStep===0，当前段当 color 步进半个视野；否则回退重搜
-        if (stateStep === 0) {
-          // leaderTone 还没找到，当前段标记为 color，步进 1×duration
-          // 第一个状态机(SEARCH)输出的 color 不带颜色分量信息（无 color 字段）
-          const dur = step.pattern?.duration || 100;
-          const t0 = freqs[i].time;
-          const tSafe = t0 + dur;
-          let safeIdx = i;
-          while (safeIdx < freqs.length && freqs[safeIdx].time < tSafe) safeIdx++;
-          if (safeIdx <= i) safeIdx = i + 1;
-          patterns.push({ startIdx: i, endIdx: safeIdx, type: 'color' });
-          i = safeIdx;
-        } else {
-          // 已匹配部分 step，匹配中断 → 回退到 leaderTone 之后继续搜索
-          stateStep = 0;
-          visBitCount = 0;
-          i++; // 步进 1 避免死循环
-        }
-        continue;
-      }
+    // SEARCH失败：
+    // 清除失败过程中产生的pattern
+    patterns.length = beforePatternCount;
 
-      // 匹配成功
-      const m = matches[0];
-      const absStart = i + m.start;
-      const absEnd = i + m.end;
-      let pType = 'match';
-      if (stateStep === 0 || stateStep === 2) pType = 'leaderTone';
-      else if (stateStep === 1) pType = 'leaderBreak';
-      else if (stateStep === 3) pType = 'visStart';
-      else if (stateStep === 12) pType = 'visStop';
-      patterns.push({ startIdx: absStart, endIdx: absEnd, type: pType, seqIdx: stateStep });
-      if (stateStep === 3) {
-        visStartT = freqs[absEnd - 1].time;
-      }
-      i = absEnd;
-      stateStep++;
+    // 写 SEARCH color fallback
+    const fallbackEnd = advanceByTime(i, 100);
 
-    } else if (step.type === 'visBit') {
-      // 每个bit使用matchPattern匹配visBit_0和visBit_1
-      console.log(`visBit[${visBitCount}] 开始匹配 i=${i} time=${freqs[i]?.time?.toFixed(1)}`);
-      const m0 = matchInWindow(i, patternDefs.visBit_0);
-      const m1 = matchInWindow(i, patternDefs.visBit_1);
-      const has0 = m0.length > 0 && m0[0].start <= 10;
-      const has1 = m1.length > 0 && m1[0].start <= 10;
-      if (!has0 && !has1) {
-        // visBit 无匹配 → 回退
-        stateStep = 0;
-        visBitCount = 0;
-        i++;
-        continue;
-      }
-      // 优先取匹配位置更靠前的；若都匹配则取start更小的
-      let visBitType, absStart, absEnd, bitFreq;
-      if (has0 && has1) {
-        if (m0[0].start <= m1[0].start) {
-          visBitType = 'visBit_0';
-          absStart = i + m0[0].start;
-          absEnd = i + m0[0].end;
-          bitFreq = patternDefs.visBit_0.freq;
-        } else {
-          visBitType = 'visBit_1';
-          absStart = i + m1[0].start;
-          absEnd = i + m1[0].end;
-          bitFreq = patternDefs.visBit_1.freq;
-        }
-      } else if (has0) {
-        visBitType = 'visBit_0';
-        absStart = i + m0[0].start;
-        absEnd = i + m0[0].end;
-        bitFreq = patternDefs.visBit_0.freq;
-      } else {
-        visBitType = 'visBit_1';
-        absStart = i + m1[0].start;
-        absEnd = i + m1[0].end;
-        bitFreq = patternDefs.visBit_1.freq;
-      }
-      patterns.push({ startIdx: absStart, endIdx: absEnd, type: visBitType, bitIdx: visBitCount, freq: bitFreq });
-      visBitCount++;
-      i = absEnd;
-      stateStep++;
-    }
+    emitPattern({
+      startIdx: i,
+      endIdx: fallbackEnd,
+      type: 'color',
+    });
 
-    // 检查是否完成整个 sequence_leaderVis
-    if (stateStep >= sequence_leaderVis.length && visBitCount >= 7) {
-      console.log(`✅ SEARCH完成 → 进入DECODE stateStep=${stateStep} visBitCount=${visBitCount} i=${i}/${freqs.length}`);
-      visBitIdx = visBitCount;
-      state = 'DECODE';
-    } else if (stateStep >= sequence_leaderVis.length) {
-      // 序列走完但 visBit 不够 → 回退
-      console.log(`⚠️ SEARCH序列走完但visBit不够 visBitCount=${visBitCount} → 回退`);
-      stateStep = 0;
-      visBitCount = 0;
-    }
-  }
-  if (state !== 'DECODE') {
-    console.log(`⛔ SEARCH结束但未进入DECODE state=${state} i=${i}/${freqs.length} stateStep=${stateStep}`);
+    i = fallbackEnd;
   }
 
-  // ══════════════════════════════════════════════════════
-  // 阶段2: DECODE — 执行 mode.sequence
-  // ══════════════════════════════════════════════════════
-  if (state === 'DECODE' && mode && mode.sequence) {
-    console.log(`🔵 DECODE开始 i=${i} time=${freqs[i]?.time?.toFixed(1)}ms mode=${mode.name} seqLen=${mode.sequence.length}`);
-    const fullSeq = mode.sequence;
-    const decodeCtx = { visStartT, visBitIdx };
-    let ci = i;
-    for (let si = 0; si < fullSeq.length; si++) {
-      const step = fullSeq[si];
-      console.log(`  DECODE step[${si}] type=${step.type} ci=${ci}/${freqs.length} time=${freqs[ci]?.time?.toFixed(1)}ms`);
-      if (step.type === 'match' || step.type === 'sync') {
-        if (ci >= freqs.length) {
-          console.log(`  ⛔ DECODE break: ci>=freqs.length at step[${si}]`);
-          break;
-        }
-        ci = matchOrFallback(ci, step);
-      } else if (step.type === 'color') {
-        const dur = step.duration;
-        const cStart = freqs[ci]?.time || 0;
-        const cEnd = cStart + dur;
-        let cEndIdx = ci;
-        while (cEndIdx < freqs.length && freqs[cEndIdx].time < cEnd) cEndIdx++;
-        if (cEndIdx <= ci) {
-          if (ci < freqs.length) {
-            patterns.push({ startIdx: ci, endIdx: freqs.length, type: 'color' });
-            ci = freqs.length;
-          }
-          continue;
-        }
-        patterns.push({ startIdx: ci, endIdx: cEndIdx, type: 'color', color: step.color });
-        ci = cEndIdx;
-      } else if (step.type === 'loop') {
-        const maxLoops = step.maxLoops || 9999;
-        let loopCount = 0;
-        while (loopCount < maxLoops && ci < freqs.length) {
-          const [newI, ok] = execSequence(step.sequence, ci, decodeCtx);
-          if (!ok || newI <= ci) {
-            console.log(`  ⛔ DECODE loop break: ok=${ok} newI=${newI} ci=${ci} loopCount=${loopCount}`);
-            break;
-          }
-          ci = newI;
-          loopCount++;
-        }
-        if (ci >= freqs.length) {
-          console.log(`  ⛔ DECODE loop结束: ci>=freqs.length, loopCount=${loopCount}`);
-        }
+  // =========================================================
+  // DECODE
+  // =========================================================
+
+  if (
+    decodeStart >= 0 &&
+    mode?.sequence
+  ) {
+    execSequence(
+      mode.sequence,
+      decodeStart,
+      {
+        visBitIdx: 7,
       }
-    }
-    console.log(`🔵 DECODE结束 ci=${ci}/${freqs.length} (剩余${freqs.length - ci}) 原因: for循环正常结束(sequence走完)`);
-    i = ci;
+    );
   }
 
-  // 合并同类型连续 pattern
-  // 注意：第一个状态机(SEARCH)不知道颜色分量，输出的 color 无 color 字段；
-  // 第二个状态机(DECODE)才知道分量，输出的 color 带 color 字段（如 Y/Cr/Cb/R/G/B）。
-  // 合并时 type 保持原始值（'color'），不把分量拼进 type；下游通过 color 字段区分分量。
+  // =========================================================
+  // merge
+  // =========================================================
+
   const merged = [];
-  for (let si = 0; si < patterns.length; si++) {
-    const s = patterns[si];
-    const isVisBit = s.type === 'visBit_0' || s.type === 'visBit_1';
-    const last = merged[merged.length - 1];
-    // visBit 不参与合并（每个 bit 独立）；其余按 type+color 合并相邻同类型同分量段
-    if (!isVisBit && last && last.type === s.type && last.color === s.color) {
+
+  for (const s of patterns) {
+    const isVisBit =
+      s.type === 'visBit_0' ||
+      s.type === 'visBit_1';
+
+    const last =
+      merged[merged.length - 1];
+
+    if (
+      !isVisBit &&
+      last &&
+      last.type === s.type &&
+      last.color === s.color
+    ) {
       last.endIdx = s.endIdx;
-      // 合并时保留第一个的 freqInfo（同类型段的理想频率应一致）
     } else {
-      merged.push({ startIdx: s.startIdx, endIdx: s.endIdx, type: s.type, color: s.color, bitIdx: s.bitIdx, freq: s.freq, freqInfo: s.freqInfo });
+      merged.push({
+        startIdx: s.startIdx,
+        endIdx: s.endIdx,
+        type: s.type,
+        color: s.color,
+        bitIdx: s.bitIdx,
+        freq: s.freq,
+        freqInfo: s.freqInfo,
+      });
     }
   }
 
-  console.log('patterns:', merged);
-  return { patterns: merged };
+  return {
+    patterns: merged,
+  };
 }

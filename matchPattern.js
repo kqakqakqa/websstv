@@ -6,9 +6,14 @@
  * @param {number} pointerIndex - 调用方的指针在 freqs 中的位置（用于确定 initial 搜索起点）
  * @returns {Array<{start: number, end: number}>} 匹配片段（start/end 为 freqs 索引）
  */
+
+// 默认频率阈值系数：pattern 未指定 freqThreshold 时，用 [freq / K, freq * K]
+// 匹配和绘制 overlay 共用同一阈值
+const freqThresholdK = 1.05;
+
 function matchPattern(freqs, pattern, pointerIndex = 0) {
   const { freq, duration } = pattern;
-  const freqThreshold = pattern.freqThreshold || [freq / 1.02, freq * 1.02];
+  const freqThreshold = pattern.freqThreshold || [freq / freqThresholdK, freq * freqThresholdK];
   const matchRatio = pattern.matchRatio ?? 0.75;
   const [fLo, fHi] = freqThreshold;
 
@@ -52,9 +57,9 @@ function matchPattern(freqs, pattern, pointerIndex = 0) {
     //
     // 惩罚正态分布参数：
     //   μ=0（初始命中点为零偏移期望）
-    //   σ = 0.05 × duration / 1.96（毫秒）
-    //   σ 推导：假设偏移超过 ±50%duration 的概率为 5%（双侧尾部），
-    //   查标准正态分布表 z₀.₀₂₅=1.96，故 σ = 50%duration / 1.96
+    //   σ = 1.00 × duration / 1.96（毫秒）
+    //   σ 推导：假设偏移超过 ±100%duration 的概率为 5%（双侧尾部），
+    //   查标准正态分布表 z₀.₀₂₅=1.96，故 σ = 100%duration / 1.96
     //   对 300ms pattern：σ≈76.5ms, stepMs=1.5ms
     //   offsetMs=0    → weight=1.0
     //   offsetMs=±σ   → weight≈0.607
@@ -68,7 +73,7 @@ function matchPattern(freqs, pattern, pointerIndex = 0) {
     // ═══════════════════════════════════════════════════════════════
     let bestStart = i;
     let bestScore = -Infinity;
-    const sigma = 0.50 * duration / 1.96;
+    const sigma = 1.00 * duration / 1.96;
     const stepMs = 0.005 * duration; // 步长 0.5% × duration
 
     // 计算给定起点 cs 的窗口 score（偏移惩罚以初始 i 为中心）
@@ -183,4 +188,4 @@ function matchPattern(freqs, pattern, pointerIndex = 0) {
   return [];
 }
 
-export { matchPattern };
+export { matchPattern, freqThresholdK };

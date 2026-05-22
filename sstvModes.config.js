@@ -60,13 +60,13 @@ const patterns = {
 // 30ms * 8    1300/1100Hz    VIS bit
 // 30ms        1200Hz         VIS stop
 const sequence_leaderVis = [
-  { type: "match", pattern: patterns.leaderTone },
-  { type: "match", pattern: patterns.leaderBreak },
-  { type: "match", pattern: patterns.leaderTone },
-  { type: "match", pattern: patterns.visStart },
+  { type: "match", label: "leaderTone", pattern: patterns.leaderTone },
+  { type: "match", label: "leaderBreak", pattern: patterns.leaderBreak },
+  { type: "match", label: "leaderTone", pattern: patterns.leaderTone },
+  { type: "match", label: "visStart", pattern: patterns.visStart },
   { type: "visBit", }, { type: "visBit", }, { type: "visBit", }, { type: "visBit", },
   { type: "visBit", }, { type: "visBit", }, { type: "visBit", }, { type: "visBit", },
-  { type: "match", pattern: patterns.visStop },
+  { type: "match", label: "visStop", pattern: patterns.visStop },
 ];
 
 const sstvModes = [

@@ -1,12 +1,14 @@
-import { sstvModes, visMap, patterns as patternDefs } from './sstvModes.config.js';
+import { sstvModes, visMap, patterns as patternDefs, freq_colorBlack, freq_colorWhite } from './sstvModes.config.js';
 import { audioToFreqs } from './audioToFreqs.js';
 import { decodeSSTV } from './sstvDecoder.js';
+import { freqThresholdK } from './matchPattern.js';
 
 // === DOM refs ===
 const fileInput = document.getElementById('audioFile');
 const freqContainer = document.getElementById('freqContainer');
 const imageCanvas = document.getElementById('imageCanvas');
 const ictx = imageCanvas.getContext('2d');
+const saveBtn = document.getElementById('saveBtn');
 const decodeBtn = document.getElementById('decodeBtn');
 
 const manualMode = document.getElementById('manualMode');
@@ -319,7 +321,15 @@ function renderImage(imageData) {
   imageCanvas.width = imageData.width;
   imageCanvas.height = imageData.height;
   ictx.putImageData(new ImageData(imageData.pixels, imageData.width, imageData.height), 0, 0);
+  saveBtn.disabled = false;
 }
+
+saveBtn.addEventListener('click', () => {
+  const a = document.createElement('a');
+  a.download = 'sstv_decoded.png';
+  a.href = imageCanvas.toDataURL('image/png');
+  a.click();
+});
 
 // 在频率图上叠画解析范围
 // 数据来源：decodeSSTV() 先调用 freqsToPatterns() 产出所有 patterns，
@@ -347,7 +357,7 @@ function drawOverlayPatterns(data) {
     if (fi && fi.freqThreshold) return fi.freqThreshold;
     if (!fi || fi.freq == null) return [minF, maxF];
     const f = fi.freq;
-    return [f / 1.02, f * 1.02];
+    return [f / freqThresholdK, f * freqThresholdK];
   }
 
   function pushOverlayItem(p, extra) {
@@ -368,9 +378,15 @@ function drawOverlayPatterns(data) {
       pushOverlayItem(p, { label: 'visBit' });
     }
   }
-  if (data.colorPatterns) {
-    for (const p of data.colorPatterns) {
-      pushOverlayItem(p, { label: p.label || 'color' });
+  if (data.annotation) {
+    for (const p of data.annotation) {
+      if (p.type !== 'color') continue;
+      const t0 = p.startIdx != null ? data._freqs?.[p.startIdx]?.time : null;
+      const t1 = p.endIdx != null ? data._freqs?.[p.endIdx - 1]?.time : null;
+      if (t0 == null || t1 == null) continue;
+      const ch = p.color;
+      const style = (ch && patternDefs['color_' + ch]) ? patternDefs['color_' + ch].displayStyle : null;
+      pushOverlayItem({ t0, t1, style, freqInfo: { freqThreshold: [freq_colorBlack, freq_colorWhite] } }, { label: ch });
     }
   }
 
