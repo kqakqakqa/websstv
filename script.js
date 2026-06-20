@@ -2,6 +2,7 @@ import { sstvModes, visMap, patterns as patternDefs, freq_colorBlack, freq_color
 import { audioToFreqs } from './audioToFreqs.js';
 import { decodeSSTV } from './sstvDecoder.js';
 import { freqThresholdK } from './matchPattern.js';
+import { computeSpectrogram, energyToColor, FFT_SIZES } from './spectrogram.js';
 
 // === DOM refs ===
 const fileInput = document.getElementById('audioFile');
@@ -34,6 +35,66 @@ let currentFreqData = null;
 let detectedVis = null;
 let selectedMode = null;
 let isAutoMode = true;       // 是否自动模式
+let showSpectrogram = false;
+let cachedSpectrogram = null;
+let cachedSpectrogramMaxLog = 0;
+
+let curFftIdx = 6;
+let curHopIdx = 5;
+const getFftSize = () => FFT_SIZES[curFftIdx];
+const getHopSize = () => FFT_SIZES[curHopIdx];
+
+const freqResSlider = document.getElementById('freqResSlider');
+const timeResSlider = document.getElementById('timeResSlider');
+const freqResLabel = document.getElementById('freqResLabel');
+const timeResLabel = document.getElementById('timeResLabel');
+const specControls = document.getElementById('specControls');
+
+function updateLabels() {
+  const sr = currentFreqData?.sr || 48000;
+  freqResLabel.textContent = (sr / getFftSize()).toFixed(1) + ' Hz';
+  timeResLabel.textContent = (getHopSize() / sr * 1000).toFixed(1) + ' ms';
+}
+
+function syncHopMax() {
+  timeResSlider.max = curFftIdx;
+  if (curHopIdx > curFftIdx) {
+    curHopIdx = curFftIdx;
+    timeResSlider.value = curHopIdx;
+  }
+}
+
+freqResSlider.addEventListener('input', () => {
+  curFftIdx = +freqResSlider.value;
+  syncHopMax();
+  updateLabels();
+  invalidateSpecAndRedraw();
+});
+
+timeResSlider.addEventListener('input', () => {
+  curHopIdx = +timeResSlider.value;
+  updateLabels();
+  invalidateSpecAndRedraw();
+});
+
+function invalidateSpecAndRedraw() {
+  cachedSpectrogram = null;
+  if (showSpectrogram) {
+    for (const seg of segmentCanvases) redrawFreqCanvas(seg);
+  }
+}
+
+const spectrogramBtn = document.getElementById('spectrogramBtn');
+spectrogramBtn.addEventListener('click', () => {
+  if (!currentFreqData) { statusMsg.textContent = '⚠️ 请先加载音频'; return; }
+  showSpectrogram = !showSpectrogram;
+  spectrogramBtn.textContent = showSpectrogram ? '🎵 隐藏频谱' : '🎵 显示频谱';
+  specControls.style.display = showSpectrogram ? 'flex' : 'none';
+  if (showSpectrogram) { syncHopMax(); updateLabels(); }
+  for (const seg of segmentCanvases) {
+    redrawFreqCanvas(seg);
+  }
+});
 
 // === 音频加载 + 频率提取 ===
 fileInput.addEventListener('change', async e => {
@@ -45,6 +106,8 @@ fileInput.addEventListener('change', async e => {
   const samples = buf.getChannelData(0);
   currentFreqData = { samples, sr: buf.sampleRate };
   detectedVis = null; selectedMode = null; isAutoMode = true;
+  cachedSpectrogram = null;
+  if (showSpectrogram) updateLabels();
   manualMode.value = ''; decodeBtn.disabled = false;
   renderFrequency(samples, buf.sampleRate);
   statusMsg.textContent = `✅ 已加载 ${(samples.length / buf.sampleRate).toFixed(1)}s, ${buf.sampleRate}Hz`;
@@ -90,13 +153,29 @@ function renderFrequency(samples, sr) {
     const fctx = fCan.getContext('2d');
     const octx = oCan.getContext('2d');
 
+    segmentCanvases.push({
+      freqCanvas: fCan, fctx,
+      overlayCanvas: oCan, octx,
+      segStartX, segW
+    });
+  }
+
+  // 绘制所有 segment 的内容
+  for (const seg of segmentCanvases) {
+    const { fctx, segStartX, segW } = seg;
+
+    // 频谱图背景（在频率曲线之前绘制）
+    if (showSpectrogram) {
+      drawSpectrogramOnCanvas(fctx, samples, sr, segStartX, segW, totalDurationMs, totalWidth, freqAreaH);
+    }
+
     // 频率曲线
     fctx.save();
     fctx.beginPath(); fctx.strokeStyle = '#0fc'; fctx.lineWidth = 1;
     let first = true;
     for (const p of freqs) {
       const absX = (p.time / totalDurationMs) * totalWidth;
-      if (absX < segStartX || absX > segEndX) { first = true; continue; }
+      if (absX < segStartX || absX > segStartX + segW) { first = true; continue; }
       const x = absX - segStartX;
       const y = freqAreaH - ((p.freq - minF) / (maxF - minF)) * freqAreaH;
       if (y < 0 || y > freqAreaH) { first = true; continue; }
@@ -118,12 +197,6 @@ function renderFrequency(samples, sr) {
     fctx.moveTo(0, freqAreaH);
     fctx.lineTo(segW, freqAreaH);
     fctx.stroke();
-
-    segmentCanvases.push({
-      freqCanvas: fCan, fctx,
-      overlayCanvas: oCan, octx,
-      segStartX, segW
-    });
   }
 
   // 保存全局数据到第一个 segment（兼容旧引用）
@@ -132,6 +205,97 @@ function renderFrequency(samples, sr) {
     segmentCanvases[0].freqCanvas._totalDurationMs = totalDurationMs;
     segmentCanvases[0].freqCanvas._totalWidth = totalWidth;
   }
+}
+
+function drawSpectrogramOnCanvas(ctx, samples, sr, segStartX, segW, totalDurationMs, totalWidth, freqAreaH) {
+  const fftSize = getFftSize();
+  const hopSize = getHopSize();
+  const specMinF = 500, specMaxF = 3500;
+  const dispMinF = 1000, dispMaxF = 2500;
+
+  if (!cachedSpectrogram || cachedSpectrogram.fftSize !== fftSize || cachedSpectrogram.hopSize !== hopSize) {
+    cachedSpectrogram = computeSpectrogram(samples, sr, specMinF, specMaxF, fftSize, hopSize);
+
+    let maxE = 0;
+    for (const col of cachedSpectrogram.cols) {
+      for (let i = 0; i < col.mag.length; i++) {
+        if (col.mag[i] > maxE) maxE = col.mag[i];
+      }
+    }
+    cachedSpectrogramMaxLog = maxE > 0 ? Math.log(1 + maxE) : 1;
+  }
+
+  const spec = cachedSpectrogram;
+  const logMax = cachedSpectrogramMaxLog;
+  const binHz = sr / fftSize;
+
+  const pxPerMs = totalWidth / totalDurationMs;
+  const colW = Math.max(2, hopSize / sr * 1000 * pxPerMs);
+
+  const freqToY = f => freqAreaH - ((f - dispMinF) / (dispMaxF - dispMinF)) * freqAreaH;
+
+  for (const col of spec.cols) {
+    const absX = (col.timeMs / totalDurationMs) * totalWidth;
+    if (absX < segStartX - colW || absX > segStartX + segW + colW) continue;
+
+    const x = absX - segStartX;
+
+    for (let k = 0; k < col.mag.length; k++) {
+      const freq = (spec.minBin + k) * binHz;
+      if (freq < dispMinF || freq > dispMaxF) continue;
+
+      const logE = Math.log(1 + col.mag[k]);
+      const e = logE / logMax;
+      ctx.fillStyle = energyToColor(e);
+
+      const yTop = freqToY(freq + binHz / 2);
+      const yBot = freqToY(freq - binHz / 2);
+      const y = Math.min(yTop, yBot);
+      const h = Math.abs(yBot - yTop) + 1;
+      ctx.fillRect(x - colW / 2, y, colW, h);
+    }
+  }
+}
+
+function redrawFreqCanvas(seg) {
+  const { freqCanvas: fCan, fctx, segStartX, segW } = seg;
+  const freqs = segmentCanvases[0].freqCanvas._freqs;
+  const totalDurationMs = segmentCanvases[0].freqCanvas._totalDurationMs;
+  const totalWidth = segmentCanvases[0].freqCanvas._totalWidth;
+  const freqAreaH = 600;
+  const minF = 1000, maxF = 2500;
+
+  fctx.clearRect(0, 0, segW, fCan.height);
+
+  // 频谱图背景
+  if (showSpectrogram && currentFreqData) {
+    drawSpectrogramOnCanvas(fctx, currentFreqData.samples, currentFreqData.sr, segStartX, segW, totalDurationMs, totalWidth, freqAreaH);
+  }
+
+  // 频率曲线
+  fctx.save();
+  fctx.beginPath(); fctx.strokeStyle = '#0fc'; fctx.lineWidth = 1;
+  let first = true;
+  for (const p of freqs) {
+    const absX = (p.time / totalDurationMs) * totalWidth;
+    if (absX < segStartX || absX > segStartX + segW) { first = true; continue; }
+    const x = absX - segStartX;
+    const y = freqAreaH - ((p.freq - minF) / (maxF - minF)) * freqAreaH;
+    if (y < 0 || y > freqAreaH) { first = true; continue; }
+    first ? fctx.moveTo(x, y) : fctx.lineTo(x, y); first = false;
+  }
+  fctx.stroke();
+  fctx.restore();
+
+  drawGrid(fctx, segW, freqAreaH, minF, maxF);
+  drawTimeAxisSegment(fctx, segW, freqAreaH, 80, totalDurationMs, totalWidth, segStartX);
+
+  fctx.strokeStyle = '#555';
+  fctx.lineWidth = 1;
+  fctx.beginPath();
+  fctx.moveTo(0, freqAreaH);
+  fctx.lineTo(segW, freqAreaH);
+  fctx.stroke();
 }
 
 function drawTimeAxisSegment(ctx, w, offsetY, axisH, totalDurationMs, totalWidth, segStartX) {

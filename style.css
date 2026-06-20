@@ -74,3 +74,19 @@ button:disabled {
 button.primary {
   background: #e67e22;
 }
+
+.spec-controls {
+  display: flex;
+  gap: 1.5rem;
+  align-items: center;
+}
+
+.spec-controls label {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.spec-controls input[type=range] {
+  width: 140px;
+}

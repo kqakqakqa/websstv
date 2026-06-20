@@ -1,4 +1,4 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="zh-CN">
 
 <head>
@@ -22,7 +22,15 @@
   </div>
 
   <button id="decodeBtn" disabled class="primary">🖼️ 解码</button>
+  <button id="spectrogramBtn">🎵 显示频谱</button>
   <span id="statusMsg"></span>
+
+  <div id="specControls" class="spec-controls" style="display:none;">
+    <label>频率精度 <input type="range" id="freqResSlider" min="0" max="9" step="1" value="6">
+      <span id="freqResLabel">93.8 Hz</span></label>
+    <label>时间精度 <input type="range" id="timeResSlider" min="0" max="6" step="1" value="5">
+      <span id="timeResLabel">10.7 ms</span></label>
+  </div>
 
   <h3>📈 频率图</h3>
   <div class="freq-container" id="freqContainer">
