@@ -300,7 +300,9 @@ function redrawFreqCanvas(seg) {
 
 function drawTimeAxisSegment(ctx, w, offsetY, axisH, totalDurationMs, totalWidth, segStartX) {
   const segEndX = segStartX + w;
-  const interval = 100;
+  const interval = 100;        // 大刻度间隔 100ms
+  const subDivs = 20;          // 大刻度之间分20小格（每格5ms）
+  const subInterval = interval / subDivs;
   const pxPerMs = totalWidth / totalDurationMs;
   const intervalPx = interval * pxPerMs;
 
@@ -322,20 +324,42 @@ function drawTimeAxisSegment(ctx, w, offsetY, axisH, totalDurationMs, totalWidth
     if (absX < segStartX - intervalPx || absX > segEndX + intervalPx) continue;
     const x = absX - segStartX;
 
+    // 大刻度长竖线
     ctx.strokeStyle = '#666';
+    ctx.lineWidth = 1.5;
     ctx.beginPath();
     ctx.moveTo(x, offsetY + 2);
-    ctx.lineTo(x, offsetY + 10);
+    ctx.lineTo(x, offsetY + 14);
     ctx.stroke();
 
     const seconds = t / 1000;
     const secs = Math.floor(seconds);
     const ms = Math.round((seconds % 1) * 1000);
     const label = `${secs}.${ms.toString().padStart(3, '0')}`;
-    ctx.fillText(label, x, offsetY + 12);
+    ctx.fillText(label, x, offsetY + 16);
+
+    // 小刻度：在大刻度之间画20格，长/短线交替（10组长短对）
+    if (t + interval <= totalDurationMs + subInterval) {
+      for (let si = 1; si < subDivs; si++) {
+        const subT = t + si * subInterval;
+        const subAbsX = subT * pxPerMs;
+        const subX = subAbsX - segStartX;
+        if (subX < 0 || subX > w) continue;
+        // 奇数格短线，偶数格中长线
+        const isLong = (si % 2 === 0);
+        ctx.strokeStyle = isLong ? '#555' : '#3a3a3a';
+        ctx.lineWidth = isLong ? 1 : 0.6;
+        const botY = offsetY + (isLong ? 10 : 5);
+        ctx.beginPath();
+        ctx.moveTo(subX, offsetY + 2);
+        ctx.lineTo(subX, botY);
+        ctx.stroke();
+      }
+    }
   }
 
   ctx.strokeStyle = '#555';
+  ctx.lineWidth = 1;
   ctx.beginPath();
   ctx.moveTo(0, offsetY + axisH);
   ctx.lineTo(w, offsetY + axisH);
@@ -403,17 +427,20 @@ function drawTimeAxis(ctx, w, offsetY, axisH, totalDurationMs) {
 }
 
 // === VIS 自动检测（解码时内部调用） ===
+// 返回 { mode } 或 { visDetected: true } 或 null
 function autoDetectVIS() {
   const firstSeg = segmentCanvases[0];
   if (!currentFreqData || !firstSeg || !firstSeg.freqCanvas._freqs) return null;
   const defaultMode = sstvModes[0];
   const res = decodeSSTV(currentFreqData.samples, currentFreqData.sr, defaultMode, firstSeg.freqCanvas._freqs);
-  if (res && res.visOverlay && res.visOverlay.matchPatterns && res.visOverlay.matchPatterns.length > 0) {
-    detectedVis = extractVisCodeFromVisBits(res.visOverlay.visPatterns);
-    drawOverlayPatterns(res);
-    return res.autoDetectedMode || null;
+  const hasVisSignal = res && res.visOverlay && res.visOverlay.matchPatterns && res.visOverlay.matchPatterns.length > 0;
+  if (!hasVisSignal) return null;
+  detectedVis = extractVisCodeFromVisBits(res.visOverlay.visPatterns);
+  drawOverlayPatterns(res);
+  if (res.visCode != null && visMap.has(res.visCode)) {
+    return { mode: visMap.get(res.visCode)[0] };
   }
-  return null;
+  return { visDetected: true, visCode: res.visCode };
 }
 
 function selectMode(mode) {
@@ -445,15 +472,21 @@ decodeBtn.addEventListener('click', () => {
   let mode = selectedMode;
   if (isAutoMode) {
     statusMsg.textContent = '🔍 自动检测 VIS...';
-    mode = autoDetectVIS();
-    if (mode) {
-      selectedMode = mode;
-      decodeBtn.disabled = false;
-      statusMsg.textContent = `✅ 自动检测: VIS → ${mode.name}`;
-    } else {
-      statusMsg.textContent = '⚠️ 未能检测到 VIS，请手动选择模式';
+    const detectResult = autoDetectVIS();
+    if (!detectResult) {
+      statusMsg.textContent = '⚠️ 未检测到 VIS 信号，请手动选择模式';
       return;
     }
+    if (detectResult.visDetected) {
+      const vis7 = (detectResult.visCode ?? 0) >> 1;
+      const visBin = '0b' + vis7.toString(2).padStart(7, '0');
+      statusMsg.textContent = `⚠️ 检测到 VIS ${visBin}(${vis7}) 但未匹配已知模式，请手动选择`;
+      return;
+    }
+    mode = detectResult.mode;
+    selectedMode = mode;
+    decodeBtn.disabled = false;
+    statusMsg.textContent = `✅ 自动检测: VIS → ${mode.name}`;
   }
   if (!mode) { statusMsg.textContent = '⚠️ 请选择模式'; return; }
 
@@ -466,10 +499,11 @@ decodeBtn.addEventListener('click', () => {
       if (imageData) {
         renderImage(imageData);
         drawOverlayPatterns(imageData);
-        // 提取 VIS code 用于显示（7位数据码）
-        const visCode = extractVisCodeFromVisBits(imageData.visOverlay?.visPatterns);
-        const visBin = '0b' + visCode.toString(2).padStart(7, '0');
-        statusMsg.textContent = `✅ 解码完成: VIS ${visBin}(${visCode}) ${mode.name} (${mode.lines}×${mode.cols})`;
+        // vis8 = 8个电平 MSB-first 直接拼接，砍掉最低位(校验位)得 vis7 用于显示
+        const vis8 = imageData.visCode ?? extractVisCodeFromVisBits(imageData.visOverlay?.visPatterns);
+        const vis7 = vis8 >> 1;
+        const visBin = '0b' + vis7.toString(2).padStart(7, '0');
+        statusMsg.textContent = `✅ 解码完成: VIS ${visBin}(${vis7}) ${mode.name} (${mode.lines}×${mode.cols})`;
       } else {
         statusMsg.textContent = '❌ 解码失败，数据不足';
       }
@@ -500,6 +534,20 @@ saveBtn.addEventListener('click', () => {
 // 再由 buildVisOverlayFromPatterns() 提取 matchPatterns(leader/vis/sync/gap) + visPatterns，
 // 以及 patternsToPixels() 提取 colorPatterns，最终在此统一绘制。
 // 除 color 外的 pattern 类型（leaderTone/leaderBreak/visStart/visStop/visBit/sync/gap）都会画出色块和标签。
+
+// 从 mode.sequence 提取颜色分量的循环节（扁平化，保留 layout），与 patternsToPixels 保持一致
+function extractColorCycle(mode) {
+  const steps = [];
+  function walk(seq) {
+    for (const s of seq) {
+      if (s.type === 'color') steps.push(s);
+      else if (s.type === 'loop') walk(s.sequence);
+    }
+  }
+  walk(mode.sequence);
+  return steps;
+}
+
 function drawOverlayPatterns(data) {
   const firstSeg = segmentCanvases[0];
   if (!firstSeg || !firstSeg.freqCanvas._totalDurationMs) return;
@@ -543,6 +591,11 @@ function drawOverlayPatterns(data) {
     }
   }
   if (data.annotation) {
+    // 从 mode.sequence 提取颜色循环节（与 patternsToPixels 保持一致）
+    const mode = data.autoDetectedMode;
+    const cycle = mode ? extractColorCycle(mode) : [];
+    let rowIdx = -1;
+    let cycleIdx = 0;
     for (const p of data.annotation) {
       if (p.type !== 'color') continue;
       const t0 = p.startIdx != null ? data._freqs?.[p.startIdx]?.time : null;
@@ -550,7 +603,25 @@ function drawOverlayPatterns(data) {
       if (t0 == null || t1 == null) continue;
       const ch = p.color;
       const style = (ch && patternDefs['color_' + ch]) ? patternDefs['color_' + ch].displayStyle : null;
-      pushOverlayItem({ t0, t1, style, freqInfo: { freqThreshold: [freq_colorBlack, freq_colorWhite] } }, { label: ch });
+      // 按 cycle 顺序确定行号
+      const stepInfo = cycle.length > 0 ? cycle[cycleIdx % cycle.length] : null;
+      cycleIdx++;
+      const layout = stepInfo?.layout || [];
+      if (layout.includes('newLine')) {
+        rowIdx++;
+        if (rowIdx >= (mode?.lines || Infinity)) break;
+      }
+      if (rowIdx < 0) rowIdx = 0;
+      // 标签：颜色:行号，跨行显示多行
+      let label = ch;
+      if (layout.includes('crossNextLine')) {
+        label = ch + ':' + (rowIdx + 1) + ',' + (rowIdx + 2);
+      } else if (layout.includes('crossPrevLine')) {
+        label = ch + ':' + rowIdx + ',' + (rowIdx + 1);
+      } else {
+        label = ch + ':' + (rowIdx + 1);
+      }
+      pushOverlayItem({ t0, t1, style, freqInfo: { freqThreshold: [freq_colorBlack, freq_colorWhite] } }, { label });
     }
   }
 
@@ -602,12 +673,17 @@ function drawOverlayPatterns(data) {
   }
 }
 
-// 从 visBitPatterns 提取 VIS 数据码值（7位，不含校验位）
+// 返回 8 位 VIS code（8 个电平按时间顺序 MSB-first 直接拼成数值），与 config 一致
 function extractVisCodeFromVisBits(visBitPatterns) {
   if (!visBitPatterns || visBitPatterns.length < 7) return 0;
-  const bits = visBitPatterns.map(p =>
+  const sorted = [...visBitPatterns].sort((a, b) => (a.bitIdx ?? 0) - (b.bitIdx ?? 0));
+  const bits = sorted.map(p =>
     Math.abs(p.freq - patternDefs.visBit_1.freq) > Math.abs(p.freq - patternDefs.visBit_0.freq) ? 0 : 1
   );
-  return (bits[0] << 6) | (bits[1] << 5) | (bits[2] << 4) | (bits[3] << 3) | (bits[4] << 2) | (bits[5] << 1) | bits[6];
+  let result = 0;
+  for (let i = 0; i < bits.length && i < 8; i++) {
+    result |= bits[i] << (7 - i);
+  }
+  return result;
 }
 

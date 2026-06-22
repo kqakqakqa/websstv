@@ -29,26 +29,30 @@ export function decodeSSTV(samples, sr, mode, freqs, lockMode = false) {
   // 如果 auto-detected mode 和传入不同，重新跑第一层
   if (activeMode !== mode) {
     const { patterns: p2 } = freqsToPatterns(freqs, activeMode);
+    const visCode2 = extractVisCodeFromPatterns(p2, freqs);
     const result = patternsToPixels(freqs, p2, activeMode);
-    return buildResult(freqs, result, activeMode, p2);
+    return buildResult(freqs, result, activeMode, p2, visCode2);
   }
 
   // ── 第二层：patterns → pixels ──
   const result = patternsToPixels(freqs, patterns, activeMode);
-  return buildResult(freqs, result, activeMode, patterns);
+  return buildResult(freqs, result, activeMode, patterns, visCode);
 }
 
-// 从 patterns 提取 VIS code（7位数据 + 1位校验，返回 8位整数）
+// 从 patterns 提取 VIS code（8 位，8 个电平按时间顺序 MSB-first 直接拼成数值）
+// config 中 mode.vis 与此格式一致
 function extractVisCodeFromPatterns(patterns, freqs) {
   const visBits = patterns.filter(p => p.type === 'visBit_0' || p.type === 'visBit_1').sort((a, b) => (a.bitIdx ?? 0) - (b.bitIdx ?? 0));
   if (visBits.length < 7) return null;
   const bits = visBits.map(p => p.type === 'visBit_0' ? 0 : 1);
-  const dataBits = (bits[0] << 6) | (bits[1] << 5) | (bits[2] << 4) | (bits[3] << 3) | (bits[4] << 2) | (bits[5] << 1) | bits[6];
-  const parityBit = bits[7] || 0;
-  return (dataBits << 1) | parityBit;
+  let result = 0;
+  for (let i = 0; i < bits.length && i < 8; i++) {
+    result |= bits[i] << (7 - i);
+  }
+  return result;
 }
 
-function buildResult(freqs, result, activeMode, patterns) {
+function buildResult(freqs, result, activeMode, patterns, visCode) {
   const visOverlay = buildVisOverlayFromPatterns(patterns, freqs);
 
   return {
@@ -58,7 +62,8 @@ function buildResult(freqs, result, activeMode, patterns) {
     visOverlay,
     annotation: patterns,
     _freqs: freqs,
-    autoDetectedMode: activeMode
+    autoDetectedMode: activeMode,
+    visCode
   };
 }
 

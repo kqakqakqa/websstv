@@ -22,7 +22,7 @@ function matchPattern(freqs, pattern, pointerIndex = 0) {
     inRange[j] = (freqs[j].freq >= fLo && freqs[j].freq <= fHi) ? 1 : 0;
   }
 
-  console.log(`matchPattern freq:${freq.toFixed(1)}Hz [${fLo.toFixed(1)}Hz,${fHi.toFixed(1)}Hz], matchRatio:${matchRatio}, dur:${duration}ms, inputLen:${freqs.length}, pointerIdx:${pointerIndex}, tRange:[${freqs[0]?.time?.toFixed(1)}ms,${freqs[freqs.length - 1]?.time?.toFixed(1)}ms]`);
+  console.log(`matchPattern freq:${freq.toFixed(1)}Hz [${fLo.toFixed(1)}Hz,${fHi.toFixed(1)}Hz], matchRatio:${matchRatio}, dur:${duration}ms, inputLen:${freqs.length}, iPointer:${pointerIndex}, tPointer:${freqs[pointerIndex]?.time?.toFixed(1)}ms, tRange:[${freqs[0]?.time?.toFixed(1)}ms,${freqs[freqs.length - 1]?.time?.toFixed(1)}ms]`);
 
   // 从 pointerIndex 位置开始搜索 initial，而非从 0 开始
   let i = pointerIndex;
@@ -45,7 +45,7 @@ function matchPattern(freqs, pattern, pointerIndex = 0) {
     //      score = (mean - variance) × positionWeight
     //      positionWeight 的正态分布始终以初始命中点 i 的时间戳为中心（μ=0）
     //      即偏移越大惩罚越重，防止漂移到同频的其他 pattern
-    //   3. 比较：如果新候选的 score > 当前 bestScore，更新 bestStart，
+    //   3. 比较：如果新候选的 score > 当前 matchedScore，更新 matchedStart，
     //      并继续向左步进；否则停止向左搜索
     //   4. 停止条件（任一满足即停）：
     //      a. 新候选的 score 不再提升（贪心停止）
@@ -53,7 +53,7 @@ function matchPattern(freqs, pattern, pointerIndex = 0) {
     //      c. 候选起点掉出 inRange（遇到杂音）
     //      d. 窗口超出 freqs 时间范围
     //
-    // 向右搜索同理。最终 bestStart 是左右各自贪心收敛后的最优位置。
+    // 向右搜索同理。最终 matchedStart 是左右各自贪心收敛后的最优位置。
     //
     // 惩罚正态分布参数：
     //   μ=0（初始命中点为零偏移期望）
@@ -71,8 +71,8 @@ function matchPattern(freqs, pattern, pointerIndex = 0) {
     //   - 遇到杂音（inRange=0）自然停止，不跨越干扰
     //   - 无硬边界，纯信号段长时能充分搜索，杂音多时尽早收敛
     // ═══════════════════════════════════════════════════════════════
-    let bestStart = i;
-    let bestScore = -Infinity;
+    let matchedStart = i;
+    let matchedScore = -Infinity;
     const sigma = 1.00 * duration / 1.96;
     const stepMs = 0.005 * duration; // 步长 0.5% × duration
 
@@ -100,21 +100,24 @@ function matchPattern(freqs, pattern, pointerIndex = 0) {
       return { score, cs, ce, mean, ratio, offsetMs };
     }
 
-    // 初始窗口
+    // 初始窗口（贪心前 matched）
+    const matchedInitial = { cs: i, ce: null };
     {
       const r = evalWindow(i);
       if (!r) {
         i++;
         continue;
       }
-      console.log(`\tinitial rel_iRange:[${r.cs},${r.ce}] tRange:[${freqs[r.cs]?.time?.toFixed(1)}ms,${freqs[r.ce]?.time?.toFixed(1)}ms] score:${r.score.toFixed(4)}`);
-      bestScore = r.score;
-      bestStart = r.cs;
+      console.log(`\tmatched rel_iRange:[${r.cs},${r.ce}] tRange:[${freqs[r.cs]?.time?.toFixed(1)}ms,${freqs[r.ce]?.time?.toFixed(1)}ms] score:${r.score.toFixed(4)}`);
+      matchedScore = r.score;
+      matchedStart = r.cs;
+      matchedInitial.cs = r.cs;
+      matchedInitial.ce = r.ce;
     }
 
     // 向左贪心步进
     {
-      let prevScore = bestScore;
+      let prevScore = matchedScore;
       let cur = i;
       while (cur > 0) {
         // 向左找到距离 ≥ stepMs 的下一个 inRange=1 的点
@@ -126,9 +129,9 @@ function matchPattern(freqs, pattern, pointerIndex = 0) {
         if (!r) break; // 窗口不达标，停止
         if (r.score <= prevScore) break; // 贪心：不再提升，停止
         prevScore = r.score;
-        if (r.score > bestScore) {
-          bestScore = r.score;
-          bestStart = r.cs;
+        if (r.score > matchedScore) {
+          matchedScore = r.score;
+          matchedStart = r.cs;
         }
         cur = next;
       }
@@ -136,7 +139,7 @@ function matchPattern(freqs, pattern, pointerIndex = 0) {
 
     // 向右贪心步进
     {
-      let prevScore = bestScore;
+      let prevScore = matchedScore;
       let cur = i;
       while (cur < freqs.length - 1) {
         // 向右找到距离 ≥ stepMs 的下一个 inRange=1 的点
@@ -148,17 +151,17 @@ function matchPattern(freqs, pattern, pointerIndex = 0) {
         if (!r) break; // 窗口不达标，停止
         if (r.score <= prevScore) break; // 贪心：不再提升，停止
         prevScore = r.score;
-        if (r.score > bestScore) {
-          bestScore = r.score;
-          bestStart = r.cs;
+        if (r.score > matchedScore) {
+          matchedScore = r.score;
+          matchedStart = r.cs;
         }
         cur = next;
       }
     }
 
     // 用 evalWindow 做最终验证，同时获取 end 索引
-    const final = evalWindow(bestStart);
-    if (final) {
+    const greedy = evalWindow(matchedStart);
+    if (greedy) {
       // ═══════════════════════════════════════════════════════════════
       // 向左扩展填补空隙：
       //   匹配成功后，由于 matchPattern 被 matchInWindow 在有限视野窗口内调用，
@@ -177,9 +180,9 @@ function matchPattern(freqs, pattern, pointerIndex = 0) {
       //   让最终的 start 对齐到上一个匹配的 end 或空隙的起点。
       //   没匹配到则按原逻辑（返回空数组）。
       // ═══════════════════════════════════════════════════════════════
-      const fillStart = 0; // 向左吞并到切片起点，占满所有空隙
-      console.log(`\tbest rel_iRange:[${fillStart},${final.ce}] tRange:[${freqs[fillStart]?.time?.toFixed(1)}ms,${freqs[final.ce]?.time?.toFixed(1)}ms] score:${final.score.toFixed(4)}`);
-      return [{ start: fillStart, end: final.ce }];
+      const adjustedStart = 0; // 向左吞并到切片起点，占满所有空隙
+      console.log(`\tadjusted rel_iRange:[${adjustedStart},${greedy.ce}] tRange:[${freqs[adjustedStart]?.time?.toFixed(1)}ms,${freqs[greedy.ce]?.time?.toFixed(1)}ms], greedBest:[${greedy.cs},${greedy.ce}] tRange:[${freqs[greedy.cs]?.time?.toFixed(1)}ms,${freqs[greedy.ce]?.time?.toFixed(1)}ms] score:${greedy.score.toFixed(4)}`);
+      return [{ start: adjustedStart, end: greedy.ce, matchedStart: matchedInitial.cs, matchedEnd: matchedInitial.ce }];
     } else {
       i++;
     }

@@ -410,7 +410,7 @@ const sstvModes = [
     sequence: getPDSequence(121.600),
   },
   {
-    vis: 0b11000000, name: 'PD 160', system: 'PD', time: 160900, lines: 400, cols: 512,
+    vis: 0b11000101, name: 'PD 160', system: 'PD', time: 160900, lines: 400, cols: 512,
     sequence: getPDSequence(195.584),
   },
   {
@@ -621,7 +621,7 @@ function getPDSequence(colorDuration) {
   ];
 }
 
-// vis -> mode list 映射
+// vis -> mode list 映射（key 含校验位）
 const visMap = new Map();
 sstvModes.forEach(m => { if (!visMap.has(m.vis)) visMap.set(m.vis, []); visMap.get(m.vis).push(m); });
 

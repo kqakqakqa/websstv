@@ -214,7 +214,7 @@
  * 【辅助函数】
  * ═══════════════════════════════════════════════════════════════════════════════
  *
- *   advanceByTime(ci, ms)
+ *   advanceByTime(idx, ms)
  *
  *     从当前 index 按时间推进。
  *
@@ -226,11 +226,11 @@
  *
  *     在局部时间窗口调用 matchPattern。
  *
- *   detectVisBit(ci, ctx)
+ *   detectVisBit(idx, ctx)
  *
  *     匹配 VIS bit。
  *
- *   matchOrFallback(ci, step)
+ *   matchOrFallback(idx, step)
  *
  *     执行 match/sync。
  *
@@ -298,9 +298,13 @@
  * ═══════════════════════════════════════════════════════════════════════════════
  */
 import { sequence_leaderVis, patterns as patternDefs } from './sstvModes.config.js';
-import { matchPattern } from './matchPattern.js';
+import { matchPattern, freqThresholdK } from './matchPattern.js';
 
 const MATCH_TOLERANCE = 10;
+const SYNC_ALIGN_RANGE_MS = 30;      // 整体sync匹配左右调整距离上限
+const SYNC_ALIGN_OFFSET_STEPS = 20;  // 偏移档数（21个候选）
+const SYNC_ALIGN_SCALE_STEPS = 20;   // 缩放档数（21个候选，±0.005）
+const SYNC_ALIGN_SCALE_RANGE = 0.005;
 
 export function freqsToPatterns(freqs, mode) {
   const patterns = [];
@@ -313,12 +317,12 @@ export function freqsToPatterns(freqs, mode) {
     patterns.push(obj);
   }
 
-  function advanceByTime(ci, ms) {
-    if (ci >= freqs.length) return freqs.length;
+  function advanceByTime(idx, ms) {
+    if (idx >= freqs.length) return freqs.length;
 
-    const tEnd = freqs[ci].time + ms;
+    const tEnd = freqs[idx].time + ms;
 
-    let endIdx = ci;
+    let endIdx = idx;
 
     while (
       endIdx < freqs.length &&
@@ -327,11 +331,189 @@ export function freqsToPatterns(freqs, mode) {
       endIdx++;
     }
 
-    if (endIdx <= ci) {
-      endIdx = Math.min(ci + 1, freqs.length);
+    if (endIdx <= idx) {
+      endIdx = Math.min(idx + 1, freqs.length);
     }
 
     return endIdx;
+  }
+
+  // 统计 sequence 中一次 loop 迭代产生多少 newLine（递归处理嵌套 loop）
+  function countNewLinesPerLoopIteration(seq) {
+    let count = 0;
+    for (const step of seq) {
+      if (step.type === 'loop') {
+        count += countNewLinesPerLoopIteration(step.sequence);
+      } else if (step.type === 'color' && step.layout && step.layout.includes('newLine')) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  // =========================================================
+  // 展平 sequence 为线性 step 列表（展开所有 loop）
+  // 每个 step: { type, dur, relOff, relEnd, color?, pattern? }
+  // maxLoops: 展开 loop 的最大次数，默认 999999
+  // =========================================================
+
+  function flattenSequence(seq, maxLoops) {
+    const steps = [];
+    function walk(subSeq) {
+      for (const step of subSeq) {
+        const dur = step.pattern?.duration || step.duration || 0;
+        if (step.type === 'loop') {
+          let loopMax = maxLoops;
+          if (loopMax == null) loopMax = 999999;
+          if (maxLoops == null && mode && mode.lines) {
+            const npl = countNewLinesPerLoopIteration([step]);
+            if (npl > 0) loopMax = Math.ceil(mode.lines / npl);
+          }
+          for (let i = 0; i < loopMax; i++) {
+            walk(step.sequence);
+          }
+        } else {
+          steps.push({
+            type: step.type,
+            dur,
+            color: step.color,
+            pattern: step.pattern || null,
+            layout: step.layout || null,
+          });
+        }
+      }
+    }
+    walk(seq);
+
+    // 计算 relOff / relEnd
+    let off = 0;
+    for (const s of steps) {
+      s.relOff = off;
+      off += s.dur;
+      s.relEnd = off;
+    }
+
+    return steps;
+  }
+
+  // =========================================================
+  // 整体 sync 匹配：搜索最佳偏移 + 最佳缩放
+  // 返回 { offsetMs, scale }
+  // =========================================================
+
+  function globalSyncAlign(freqs, decodeStartIdx, mode) {
+    // 用完整展开的 flatSteps（和 DECODE 同一个），均匀选择 20 个 sync
+    const allSteps = flattenSequence(mode.sequence);
+    const allSyncs = allSteps.filter(s => s.type === 'sync');
+    if (allSyncs.length === 0) return { offsetMs: 0, scale: 1, flatSteps: allSteps };
+
+    // 均匀采样 20 个 sync
+    const N = 20;
+    const syncs = [];
+    if (allSyncs.length <= N) {
+      syncs.push(...allSyncs);
+    } else {
+      for (let i = 0; i < N; i++) {
+        syncs.push(allSyncs[Math.floor(i * allSyncs.length / N)]);
+      }
+    }
+
+    const t0 = freqs[decodeStartIdx].time;
+
+    // 预计算 inRange 数组
+    const inRangeCache = new Map();
+    function getInRange(freq) {
+      const key = freq.toFixed(0);
+      if (inRangeCache.has(key)) return inRangeCache.get(key);
+      const fLo = freq / freqThresholdK;
+      const fHi = freq * freqThresholdK;
+      const arr = new Uint8Array(freqs.length);
+      for (let j = 0; j < freqs.length; j++) {
+        arr[j] = (freqs[j].freq >= fLo && freqs[j].freq <= fHi) ? 1 : 0;
+      }
+      inRangeCache.set(key, arr);
+      return arr;
+    }
+
+    // 总 sync 时长（全部迭代），用于时间加权归一化
+    const totalSyncDur = syncs.reduce((sum, s) => sum + s.dur, 0);
+
+    function score(offsetMs, scale) {
+      let weightedSum = 0;
+      for (const s of syncs) {
+        const tStart = t0 + offsetMs + s.relOff * scale;
+        const tEnd = tStart + s.dur * scale;
+        const inRange = getInRange(s.pattern.freq);
+        let si = decodeStartIdx;
+        while (si > 0 && freqs[si - 1].time > tStart) si--;
+        while (si < freqs.length && freqs[si].time < tStart) si++;
+        if (si >= freqs.length) continue;
+        let ei = si;
+        while (ei < freqs.length && freqs[ei].time < tEnd) ei++;
+        const cnt = ei - si;
+        if (cnt <= 0) continue;
+        let sum = 0;
+        for (let k = si; k < ei; k++) sum += inRange[k];
+        weightedSum += (sum / cnt) * (s.dur / totalSyncDur);
+      }
+      return weightedSum;
+    }
+
+    // 三次二分搜索：每次范围 = 上次最佳值 ± 上次步长的 2 倍，再分 20 档
+    let bestOffset = 0, bestScale = 1, bestScore = -Infinity;
+    let offsetRange = SYNC_ALIGN_RANGE_MS;
+    let scaleRange = SYNC_ALIGN_SCALE_RANGE;
+
+    for (let pass = 0; pass < 3; pass++) {
+      const passOffsetStep = (offsetRange * 2) / SYNC_ALIGN_OFFSET_STEPS;
+      const passScaleStep = (scaleRange * 2) / SYNC_ALIGN_SCALE_STEPS;
+
+      // 本轮搜索中心（以上一轮 best 为准）
+      const centerOffset = bestOffset;
+      const centerScale = bestScale;
+      let passBestOffset = centerOffset, passBestScale = centerScale, passBestScore = -Infinity;
+      const passScores = [];
+
+      for (let oi = 0; oi <= SYNC_ALIGN_OFFSET_STEPS; oi++) {
+        const offset = centerOffset - offsetRange + oi * passOffsetStep;
+        const row = [];
+        for (let si = 0; si <= SYNC_ALIGN_SCALE_STEPS; si++) {
+          const scale = centerScale - scaleRange + si * passScaleStep;
+          const s = score(offset, scale);
+          row.push(s);
+          if (s > passBestScore) { passBestScore = s; passBestOffset = offset; passBestScale = scale; }
+        }
+        passScores.push(row);
+      }
+
+      // 更新全局 best
+      if (passBestScore > bestScore) {
+        bestScore = passBestScore;
+        bestOffset = passBestOffset;
+        bestScale = passBestScale;
+      }
+
+      // 打印评分矩阵（以 center 为参考）
+      const offsetLabels = [];
+      for (let oi = 0; oi <= SYNC_ALIGN_OFFSET_STEPS; oi++) offsetLabels.push(`${(centerOffset - offsetRange + oi * passOffsetStep).toFixed(1)}ms`);
+      console.log(`[globalSyncAlign] pass${pass + 1} offset\\scale\t${offsetLabels.join('\t')}`);
+      for (let si = 0; si <= SYNC_ALIGN_SCALE_STEPS; si++) {
+        const sc = centerScale - scaleRange + si * passScaleStep;
+        const row = [];
+        for (let oi = 0; oi < passScores.length; oi++) row.push(passScores[oi][si].toFixed(6));
+        console.log(`${sc.toFixed(6)}\t${row.join('\t')}`);
+      }
+
+      console.log(`[globalSyncAlign] pass${pass + 1} result: center=(${centerOffset.toFixed(1)}ms,${centerScale.toFixed(6)}) best=(${passBestOffset.toFixed(3)}ms,${passBestScale.toFixed(6)}) score=${passBestScore.toFixed(6)}`);
+
+      // 下一轮范围 = 当前步长的 2 倍
+      offsetRange = passOffsetStep * 2;
+      scaleRange = passScaleStep * 2;
+    }
+
+    // ←── 最终结果：bestOffset / bestScale 即三次二分搜索后的全局最优 ──→
+    console.log(`[globalSyncAlign] final offset=${bestOffset.toFixed(3)}ms scale=${bestScale.toFixed(6)} score=${bestScore.toFixed(6)} syncs:${syncs.length}`);
+    return { offsetMs: bestOffset, scale: bestScale, flatSteps: allSteps };
   }
 
   // =========================================================
@@ -392,6 +574,10 @@ export function freqsToPatterns(freqs, mode) {
 
         const endIdx = wStart + r.end;
 
+        // matched（贪心前初始窗口）的相对索引 → 全局索引
+        const matchedStartIdx = wStart + (r.matchedStart ?? r.start);
+        const matchedEndIdx = wStart + (r.matchedEnd ?? r.end);
+
         if (startIdx >= endIdx) {
           return null;
         }
@@ -399,6 +585,8 @@ export function freqsToPatterns(freqs, mode) {
         return {
           startIdx,
           endIdx,
+          matchedStartIdx,
+          matchedEndIdx,
         };
       })
       .filter(Boolean);
@@ -408,17 +596,17 @@ export function freqsToPatterns(freqs, mode) {
   // visBit
   // =========================================================
 
-  function detectVisBit(ci, ctx) {
-    const m0 = matchInWindow(ci, patternDefs.visBit_0);
-    const m1 = matchInWindow(ci, patternDefs.visBit_1);
+  function detectVisBit(idx, ctx) {
+    const m0 = matchInWindow(idx, patternDefs.visBit_0);
+    const m1 = matchInWindow(idx, patternDefs.visBit_1);
 
     const has0 =
       m0.length &&
-      m0[0].startIdx - ci <= MATCH_TOLERANCE;
+      m0[0].startIdx - idx <= MATCH_TOLERANCE;
 
     const has1 =
       m1.length &&
-      m1[0].startIdx - ci <= MATCH_TOLERANCE;
+      m1[0].startIdx - idx <= MATCH_TOLERANCE;
 
     if (!has0 && !has1) {
       return null;
@@ -429,7 +617,25 @@ export function freqsToPatterns(freqs, mode) {
     let freq;
 
     if (has0 && has1) {
-      if (m0[0].startIdx <= m1[0].startIdx) {
+      // 期望窗口：[tPointer, tPointer+duration]
+      const dur = patternDefs.visBit_0.duration;
+      const tExpectedStart = freqs[idx].time;
+      const tExpectedEnd = tExpectedStart + dur;
+      // 计算匹配窗口与期望窗口的重叠时间
+      function overlap(tS, tE) {
+        const oStart = Math.max(tS, tExpectedStart);
+        const oEnd = Math.min(tE, tExpectedEnd);
+        return Math.max(0, oEnd - oStart);
+      }
+      // 用 matched（贪心前初始窗口）比较
+      const t0Start = freqs[m0[0].matchedStartIdx].time;
+      const t0End = freqs[m0[0].matchedEndIdx].time;
+      const t1Start = freqs[m1[0].matchedStartIdx].time;
+      const t1End = freqs[m1[0].matchedEndIdx].time;
+      const overlap0 = overlap(t0Start, t0End);
+      const overlap1 = overlap(t1Start, t1End);
+      // 优先选择 matched tRange 与 [tPointer, tPointer+duration] 重叠更大的匹配
+      if (overlap0 >= overlap1) {
         selected = m0[0];
         type = 'visBit_0';
         freq = patternDefs.visBit_0.freq;
@@ -461,16 +667,12 @@ export function freqsToPatterns(freqs, mode) {
 
   // =========================================================
   // match/sync
+  // sync：固定时长，不调用 matchPattern 做可变长度搜索
+  // match（仅 leaderVis 使用）：仍然调用 matchPattern
   // =========================================================
 
-  function matchOrFallback(ci, step) {
+  function matchOrFallback(idx, step) {
     const dur = step.pattern?.duration || 100;
-
-    const matches = matchInWindow(ci, step.pattern);
-
-    const matched =
-      matches.length &&
-      matches[0].startIdx - ci <= MATCH_TOLERANCE;
 
     const matchType =
       step.label || step.type;
@@ -483,9 +685,33 @@ export function freqsToPatterns(freqs, mode) {
       : null;
 
     // =====================================================
-    // 成功
+    // sync：固定时长，直接按 duration 推进
     // =====================================================
 
+    if (step.type === 'sync') {
+      const endIdx = advanceByTime(idx, dur);
+
+      emitPattern({
+        startIdx: idx,
+        endIdx,
+        type: matchType,
+        freqInfo,
+      });
+
+      return endIdx;
+    }
+
+    // =====================================================
+    // match（仅 leaderVis 使用）
+    // =====================================================
+
+    const matches = matchInWindow(idx, step.pattern);
+
+    const matched =
+      matches.length &&
+      matches[0].startIdx - idx <= MATCH_TOLERANCE;
+
+    // 成功
     if (matched) {
       const m = matches[0];
 
@@ -499,33 +725,13 @@ export function freqsToPatterns(freqs, mode) {
       return m.endIdx;
     }
 
-    // =====================================================
-    // sync fallback
-    // =====================================================
-
-    if (step.type === 'sync') {
-      const endIdx = advanceByTime(ci, dur);
-
-      emitPattern({
-        startIdx: ci,
-        endIdx,
-        type: matchType,
-        freqInfo,
-      });
-
-      return endIdx;
-    }
-
-    // =====================================================
     // match fallback
-    // =====================================================
-
     const half = dur / 2;
 
-    const halfEnd = advanceByTime(ci, half);
+    const halfEnd = advanceByTime(idx, half);
 
     emitPattern({
-      startIdx: ci,
+      startIdx: idx,
       endIdx: halfEnd,
       type: 'color',
       freqInfo,
@@ -569,22 +775,22 @@ export function freqsToPatterns(freqs, mode) {
   }
 
   // =========================================================
-  // sequence 执行器
+  // sequence 执行器（SEARCH 阶段使用）
   // =========================================================
 
   function execSequence(seq, startI, ctx) {
-    let ci = startI;
+    let idx = startI;
 
     for (const step of seq) {
-      if (ci >= freqs.length) {
-        return [ci, false];
+      if (idx >= freqs.length) {
+        return [idx, false];
       }
 
       if (
         step.type === 'match' ||
         step.type === 'sync'
       ) {
-        ci = matchOrFallback(ci, step);
+        idx = matchOrFallback(idx, step);
         continue;
       }
 
@@ -593,13 +799,13 @@ export function freqsToPatterns(freqs, mode) {
       // =====================================================
 
       if (step.type === 'visBit') {
-        const newI = detectVisBit(ci, ctx);
+        const newI = detectVisBit(idx, ctx);
 
         if (newI == null) {
-          return [ci, false];
+          return [idx, false];
         }
 
-        ci = newI;
+        idx = newI;
 
         continue;
       }
@@ -610,18 +816,18 @@ export function freqsToPatterns(freqs, mode) {
 
       if (step.type === 'color') {
         const endIdx = advanceByTime(
-          ci,
+          idx,
           step.duration
         );
 
         emitPattern({
-          startIdx: ci,
+          startIdx: idx,
           endIdx,
           type: 'color',
           color: step.color,
         });
 
-        ci = endIdx;
+        idx = endIdx;
 
         continue;
       }
@@ -631,33 +837,77 @@ export function freqsToPatterns(freqs, mode) {
       // =====================================================
 
       if (step.type === 'loop') {
-        const maxLoops =
-          step.maxLoops || 999999;
+        // 根据 mode.lines 自动计算循环次数上限
+        // maxLoops = totalLines / newLinePerLoop（向上取整）
+        let maxLoops = step.maxLoops;
+        if (maxLoops == null && mode && mode.lines) {
+          const npl = countNewLinesPerLoopIteration([step]);
+          if (npl > 0) {
+            maxLoops = Math.ceil(mode.lines / npl);
+          }
+        }
+        if (maxLoops == null) maxLoops = 999999;
 
         let loopCount = 0;
 
         while (
           loopCount < maxLoops &&
-          ci < freqs.length
+          idx < freqs.length
         ) {
           const [newI, ok] = execSequence(
             step.sequence,
-            ci,
+            idx,
             ctx
           );
 
-          if (!ok || newI <= ci) {
+          if (!ok || newI <= idx) {
             break;
           }
 
-          ci = newI;
+          idx = newI;
 
           loopCount++;
         }
       }
     }
 
-    return [ci, true];
+    return [idx, true];
+  }
+
+  // =========================================================
+  // 按展平 step 列表执行 DECODE（所有 step 已经展开，含 relOff/relEnd/dur）
+  // 绝对时间定位，timeOffset 纯理论值，无累积误差
+  // =========================================================
+
+  function execFlatSteps(steps, startTime) {
+    function findIndex(time) {
+      let idx = 0;
+      while (idx < freqs.length && freqs[idx].time < time) idx++;
+      return idx;
+    }
+
+    for (let i = 0; i < steps.length; i++) {
+      const s = steps[i];
+      const tStart = startTime + s.relOff;
+      const tEnd = tStart + s.dur;
+      const si = findIndex(tStart);
+      if (si >= freqs.length) break;
+      let ei = findIndex(tEnd);
+      if (ei <= si) ei = Math.min(si + 1, freqs.length);
+
+      const extraLabel = s.type === 'color' ? ` color:${s.color}` : s.type === 'sync' ? ` freq:${s.pattern?.freq}` : '';
+      console.log(`[execFlat] step:${s.type}${extraLabel} dur:${s.dur.toFixed(1)} relStart:${s.relOff.toFixed(1)} relEnd:${s.relEnd.toFixed(1)} absStart:${tStart.toFixed(1)} absEnd:${tEnd.toFixed(1)} si:${si} ei:${ei} si.time:${freqs[si]?.time?.toFixed(1)} ei.time:${freqs[Math.min(ei, freqs.length - 1)]?.time?.toFixed(1)}`);
+
+      const freqInfo = s.pattern
+        ? { freq: s.pattern.freq, freqThreshold: s.pattern.freqThreshold }
+        : null;
+
+      if (s.type === 'sync') {
+        emitPattern({ startIdx: si, endIdx: ei, type: 'sync', freqInfo });
+      } else if (s.type === 'color') {
+        emitPattern({ startIdx: si, endIdx: ei, type: 'color', color: s.color });
+      }
+    }
   }
 
   // =========================================================
@@ -705,18 +955,43 @@ export function freqsToPatterns(freqs, mode) {
 
   // =========================================================
   // DECODE
+  // leaderVis 只作为初步位置提供，得出 sstvMode 和 decodeStart 后
+  // 用整体 sync 匹配找到最佳偏移，再执行 sequence
   // =========================================================
 
   if (
     decodeStart >= 0 &&
     mode?.sequence
   ) {
-    execSequence(
-      mode.sequence,
-      decodeStart,
-      {
-        visBitIdx: 7,
+    // 整体 sync 匹配：找到最佳偏移和缩放，同时返回已展平的 flatSteps
+    const { offsetMs, scale, flatSteps } = globalSyncAlign(freqs, decodeStart, mode);
+
+    // 将 decodeStart 调整到最佳偏移位置
+    if (offsetMs !== 0) {
+      const targetTime = freqs[decodeStart].time + offsetMs;
+      let newStart = decodeStart;
+      if (offsetMs < 0) {
+        while (newStart > 0 && freqs[newStart - 1].time > targetTime) newStart--;
+      } else {
+        while (newStart < freqs.length - 1 && freqs[newStart].time < targetTime) newStart++;
       }
+      decodeStart = newStart;
+    }
+
+    // 对新展开的 flatSteps 做深拷贝，应用缩放到 relOff/relEnd/dur（避免污染评分用的原始数据）
+    const decodeSteps = flatSteps.map(s => ({ ...s }));
+    if (scale !== 1) {
+      for (const s of decodeSteps) {
+        s.relOff *= scale;
+        s.relEnd *= scale;
+        s.dur *= scale;
+      }
+    }
+    console.log(`[DECODE] steps:${decodeSteps.length} totalDur:${decodeSteps.length > 0 ? decodeSteps[decodeSteps.length - 1].relEnd.toFixed(0) : 0} scale:${scale.toFixed(6)}`);
+
+    execFlatSteps(
+      decodeSteps,
+      freqs[decodeStart].time,
     );
   }
 

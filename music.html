@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>SSTV 音乐生成器</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <h2>🎵 SSTV 音乐生成器</h2>
+  <p><a href="index.html">← 返回解码器</a></p>
+
+  <input type="file" id="musicFile" accept="audio/*">
+  <select id="sstvMode"></select>
+  <div id="modeInfo" style="font-size:0.9em;color:#888"></div>
+
+  <label><input type="checkbox" id="normalizeToggle" checked> 响度归一化</label>
+  <label><input type="checkbox" id="carrierToggle" checked> 载波调制</label>
+  <button id="filterBtn" disabled>🔊 试听截断音频</button>
+  <button id="generateBtn" disabled class="primary">🎶 生成 SSTV</button>
+  <span id="statusMsg"></span>
+
+  <audio id="audioPlayer" controls style="width:100%"></audio>
+  <button id="downloadBtn" disabled>💾 下载 WAV</button>
+
+  <script type="module" src="music.js"></script>
+</body>
+</html>
